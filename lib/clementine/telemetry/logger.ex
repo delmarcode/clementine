@@ -101,7 +101,7 @@ defmodule Clementine.Telemetry.Logger do
       end
 
     Logger.log(:error, fn ->
-      "[Clementine] Rollout failed #{identity(metadata)} duration=#{duration_ms(measurements)}ms#{iterations} kind=#{metadata.kind} error_kind=#{metadata[:error_kind]} reason=#{inspect(metadata.reason)}"
+      "[Clementine] Rollout failed #{identity(metadata)} duration=#{duration_ms(measurements)}ms#{iterations} kind=#{metadata.kind} error_kind=#{metadata[:error_kind]} reason=#{inspect(Clementine.LLM.Transport.safe(metadata.reason))}"
     end)
 
     _ = config
@@ -125,7 +125,7 @@ defmodule Clementine.Telemetry.Logger do
 
   def handle_event([:clementine, :llm, :exception], measurements, metadata, config) do
     Logger.log(:error, fn ->
-      "[Clementine] LLM call failed #{identity(metadata)} iteration=#{metadata.iteration} duration=#{duration_ms(measurements)}ms error_code=#{metadata[:error_code]} reason=#{inspect(metadata.reason)}"
+      "[Clementine] LLM call failed #{identity(metadata)} iteration=#{metadata.iteration} duration=#{duration_ms(measurements)}ms error_code=#{metadata[:error_code]} reason=#{inspect(Clementine.LLM.Transport.safe(metadata.reason))}"
     end)
 
     _ = config
@@ -145,7 +145,7 @@ defmodule Clementine.Telemetry.Logger do
 
   def handle_event([:clementine, :tool, :exception], measurements, metadata, config) do
     Logger.log(:error, fn ->
-      "[Clementine] Tool crashed #{tool_summary(metadata)} duration=#{duration_ms(measurements)}ms kind=#{metadata.kind} reason=#{inspect(metadata.reason)}"
+      "[Clementine] Tool crashed #{tool_summary(metadata)} duration=#{duration_ms(measurements)}ms kind=#{metadata.kind} reason=#{inspect(Clementine.LLM.Transport.safe(metadata.reason))}"
     end)
 
     _ = config
@@ -195,7 +195,7 @@ defmodule Clementine.Telemetry.Logger do
 
   def handle_event([:clementine, :run, :requeued], _measurements, metadata, config) do
     Logger.log(config.level, fn ->
-      "[Clementine] Run requeued #{run_summary(metadata)} reason=#{inspect(metadata.reason)}"
+      "[Clementine] Run requeued #{run_summary(metadata)} reason=#{inspect(Clementine.LLM.Transport.safe(metadata.reason))}"
     end)
   end
 

@@ -141,18 +141,33 @@ defmodule Clementine.LLM.Anthropic.Binding do
   @doc """
   Logs the thinking the API dropped or let through stale, which a
   response lists in `input_transformations` when the request sent the
-  binding-controls beta (`prefix_mismatch:`). Counts and reasons only.
+  binding-controls beta (`prefix_mismatch:`). Counts and reasons only,
+  and a type or reason only when it is a plain identifier
+  (`thinking_dropped`): anything else in the answer, which a proxy could
+  fill with the request's headers, is counted as `other`.
   """
   def report(%{"input_transformations" => [_ | _] = transformations}) do
     reasons =
       transformations
-      |> Enum.frequencies_by(&"#{&1["type"]}:#{&1["reason"]}")
+      |> Enum.frequencies_by(fn
+        %{} = transformation ->
+          "#{identifier(transformation["type"])}:#{identifier(transformation["reason"])}"
+
+        _other ->
+          "other:other"
+      end)
       |> Enum.map_join(", ", fn {reason, count} -> "#{count} #{reason}" end)
 
     Logger.warning("Anthropic transformed replayed thinking blocks: #{reasons}")
   end
 
   def report(_message), do: :ok
+
+  defp identifier(value) when is_binary(value) do
+    if Regex.match?(~r/\A[a-z_]{1,64}\z/, value), do: value, else: "other"
+  end
+
+  defp identifier(_value), do: "other"
 
   @doc "The stored form of a digest."
   def stamp(digest), do: Base.url_encode64(digest, padding: false)

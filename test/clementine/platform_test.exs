@@ -144,6 +144,102 @@ defmodule Clementine.PlatformTest do
         Platform.auth_headers(Platform.fetch!(:proxy), :messages)
       end
     end
+
+    test "a credential is trimmed at its ends, in every shape" do
+      System.put_env("CLEMENTINE_PLATFORM_TEST_KEY", "sk-from-env\n")
+      on_exit(fn -> System.delete_env("CLEMENTINE_PLATFORM_TEST_KEY") end)
+
+      for {credential, sent} <- [
+            {"  sk-literal\r\n", "sk-literal"},
+            {{:system, "CLEMENTINE_PLATFORM_TEST_KEY"}, "sk-from-env"},
+            {{__MODULE__, :returns, ["\tsk-minted \n"]}, "sk-minted"}
+          ] do
+        put(anthropic: [api_key: credential], openrouter: [api_key: credential])
+
+        assert Platform.auth_headers(Platform.fetch!(:anthropic), :messages) ==
+                 [{"x-api-key", sent}]
+
+        assert Platform.auth_headers(Platform.fetch!(:openrouter), :chat_completions) ==
+                 [{"authorization", "Bearer " <> sent}]
+
+        assert Platform.resolve_credential(credential) == {:ok, sent}
+      end
+    end
+
+    test "a credential no header can carry is refused, naming the platform and where it " <>
+           "came from, never the value" do
+      on_exit(fn -> System.delete_env("CLEMENTINE_PLATFORM_TEST_KEY") end)
+
+      for bad <- ["\n", "\r\n", "\0", "\a", "\e", "\x7F", " ", "\t", "é", <<0xFF>>] do
+        key = "sk-ant-Zq7LEAKa" <> bad <> "Wx9CANARYb"
+        # An environment variable holds neither a NUL nor invalid UTF-8.
+        env? = bad != "\0" and String.valid?(bad)
+        if env?, do: System.put_env("CLEMENTINE_PLATFORM_TEST_KEY", key)
+
+        for {credential, from} <-
+              [
+                {key, ""},
+                {{__MODULE__, :returns, [key]},
+                 " in what Clementine.PlatformTest.returns/1 returned"}
+              ] ++
+                if(env?,
+                  do: [
+                    {{:system, "CLEMENTINE_PLATFORM_TEST_KEY"},
+                     " in the environment variable CLEMENTINE_PLATFORM_TEST_KEY"}
+                  ],
+                  else: []
+                ) do
+          put(foundry: [resource: "r", api_key: credential])
+
+          error =
+            assert_raise ArgumentError, fn ->
+              Platform.auth_headers(Platform.fetch!(:foundry), :messages)
+            end
+
+          assert error.message ==
+                   "config :clementine, :platforms, foundry: [api_key: ...] has non-printable " <>
+                     "characters#{from}: a credential is printable ASCII with no spaces once " <>
+                     "its ends are trimmed"
+
+          refute error.message =~ "LEAK"
+          refute error.message =~ "CANARY"
+        end
+      end
+    end
+
+    test "a credential of only whitespace has none: a required one raises, an optional one " <>
+           "sends no header" do
+      put(
+        anthropic: [api_key: " \r\n\t"],
+        proxy: [protocol: :messages, base_url: "https://p", api_key: "\n"]
+      )
+
+      assert_raise ArgumentError, ~r/anthropic: \[api_key: ...\] is blank/, fn ->
+        Platform.auth_headers(Platform.fetch!(:anthropic), :messages)
+      end
+
+      assert Platform.auth_headers(Platform.fetch!(:proxy), :messages) == []
+
+      put(anthropic: [api_key: {__MODULE__, :returns, ["  "]}])
+
+      assert_raise ArgumentError,
+                   ~r/resolved to no value: Clementine.PlatformTest.returns\/1 returned only whitespace/,
+                   fn -> Platform.auth_headers(Platform.fetch!(:anthropic), :messages) end
+    end
+
+    test "an {m, f, a} that raises is named by its module and function, never its message " <>
+           "or arguments" do
+      put(bedrock: [region: "us-east-1", api_key: {__MODULE__, :raises, ["sk-Zq7LEAKa"]}])
+
+      error =
+        assert_raise ArgumentError, fn ->
+          Platform.auth_headers(Platform.fetch!(:bedrock), :messages)
+        end
+
+      assert error.message ==
+               "config :clementine, :platforms, bedrock: [api_key: ...] " <>
+                 "Clementine.PlatformTest.raises/1 raised RuntimeError"
+    end
   end
 
   describe "fetch/1" do
@@ -336,6 +432,33 @@ defmodule Clementine.PlatformTest do
       assert :ok = Platform.validate_config!()
     end
 
+    test "a literal credential no request could send fails boot, never printing it" do
+      for {literal, why} <- [
+            {"  \n", "is blank"},
+            {"sk-ant-Zq7LEAKa\nWx9CANARYb", "has non-printable characters"}
+          ] do
+        put(anthropic: [api_key: literal])
+        error = assert_raise ArgumentError, &Platform.validate_config!/0
+
+        assert error.message =~
+                 "Invalid :clementine, :platforms: anthropic: [api_key: ...] #{why}"
+
+        refute error.message =~ "LEAK"
+      end
+
+      # Trimmed, it is sendable; blank where a credential is optional
+      # sends no header; and an environment variable or a function is
+      # resolved per request, never at boot.
+      put(
+        anthropic: [api_key: "sk-ant-literal\n"],
+        openai_compatible: [base_url: "http://localhost:1/v1", api_key: " "],
+        openai: [api_key: {:system, "CLEMENTINE_PLATFORM_TEST_UNSET"}],
+        bedrock: [region: "us-east-1", api_key: {__MODULE__, :returns, ["bad\nvalue"]}]
+      )
+
+      assert :ok = Platform.validate_config!()
+    end
+
     test "an app config key the platforms replaced fails every request too" do
       put(anthropic: [api_key: "k", base_url: "http://localhost:1"])
       Application.put_env(:clementine, :anthropic_base_url, "http://localhost:2")
@@ -402,6 +525,8 @@ defmodule Clementine.PlatformTest do
   end
 
   def token(kind), do: "#{kind}-token"
+  def returns(value), do: value
+  def raises(secret), do: raise("could not mint a token from #{secret}")
   def ok_tuple, do: {:ok, "sk-not-a-real-key"}
   def number, do: 42
   def nothing, do: nil

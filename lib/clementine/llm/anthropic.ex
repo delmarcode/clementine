@@ -111,7 +111,7 @@ defmodule Clementine.LLM.Anthropic do
   alias Clementine.Platform
   alias Clementine.LLM.Anthropic.{Binding, Messages, Tools}
   alias Clementine.LLM.Message.SystemMessage
-  alias Clementine.LLM.{Cache, Policy, ProviderStream, ProviderUsage}
+  alias Clementine.LLM.{Cache, Policy, ProviderStream, ProviderUsage, Transport}
   alias Clementine.LLM.Reasoning
   alias Clementine.LLM.Response
   alias Clementine.LLM.StreamParser
@@ -132,13 +132,16 @@ defmodule Clementine.LLM.Anthropic do
     retry_opts = Application.get_env(:clementine, :retry, [])
     max_attempts = Keyword.get(retry_opts, :max_attempts, 3)
 
-    with {:ok, response} <- do_call_with_retry(url, body, headers, max_attempts, 1) do
-      {:ok, %{response | binding: binding}}
+    case Transport.safely(headers, fn ->
+           do_call_with_retry(url, body, headers, max_attempts, 1)
+         end) do
+      {:ok, response} -> {:ok, %{response | binding: binding}}
+      error -> error
     end
   end
 
   defp do_call_with_retry(url, body, headers, max_attempts, attempt) do
-    case Req.post(url, json: body, headers: headers, receive_timeout: 120_000) do
+    case Transport.post(url, headers, json: body, receive_timeout: 120_000) do
       {:ok, %{status: 200, body: resp_body}} ->
         {:ok, parse_response(resp_body)}
 
@@ -214,9 +217,11 @@ defmodule Clementine.LLM.Anthropic do
     budget_ends = System.monotonic_time(:millisecond) + receive_timeout
 
     stream =
-      ProviderStream.new(StreamParser, fn parent, ref ->
-        do_stream_request(url, body, headers, parent, ref, budget_ends)
-      end)
+      ProviderStream.new(
+        StreamParser,
+        fn parent, ref -> do_stream_request(url, body, headers, parent, ref, budget_ends) end,
+        secrets: Transport.secrets(headers)
+      )
 
     # The turn this request produces is bound to it: the binding leads the
     # stream, and the accumulator sets it on the response. What the
@@ -250,9 +255,8 @@ defmodule Clementine.LLM.Anthropic do
     end
 
     result =
-      Req.post(url,
+      Transport.post(url, headers,
         json: body,
-        headers: headers,
         into: callback,
         decode_body: false,
         receive_timeout: remaining_budget(budget_ends)
@@ -311,8 +315,9 @@ defmodule Clementine.LLM.Anthropic do
   # report the provider's actual message, as a raw string — the request
   # sets decode_body: false because Req decoding the accumulated JSON
   # would turn a malformed error body into a Jason.DecodeError that masks
-  # the HTTP status. A 200 body is never buffered — the parser consumes
-  # it as it streams.
+  # the HTTP status (`Clementine.LLM.Transport.failure/2` decodes it where
+  # it is JSON). A 200 body is never buffered — the parser consumes it as
+  # it streams.
   defp accumulate_error_body(%{status: 200} = resp, _data), do: resp
   defp accumulate_error_body(resp, data), do: %{resp | body: resp.body <> data}
 

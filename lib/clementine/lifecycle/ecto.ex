@@ -535,13 +535,13 @@ if Code.ensure_loaded?(Ecto.Query) do
       rescue
         e ->
           Logger.error(
-            "#{inspect(module)}.after_transition/3 raised: #{Exception.message(e)} " <>
+            "#{inspect(module)}.after_transition/3 raised: #{Clementine.LLM.Transport.message(e)} " <>
               "(op: #{transition.op}, run: #{inspect(transition.run_ref)})"
           )
       catch
         kind, reason ->
           Logger.error(
-            "#{inspect(module)}.after_transition/3 #{kind}: #{inspect(reason)} " <>
+            "#{inspect(module)}.after_transition/3 #{kind}: #{inspect(Clementine.LLM.Transport.safe(reason))} " <>
               "(op: #{transition.op}, run: #{inspect(transition.run_ref)})"
           )
       end

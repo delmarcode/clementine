@@ -246,8 +246,8 @@ defmodule Mix.Tasks.Clementine.ModelsTest do
       assert catch_exit(Task.run(argv ++ ["--model", "claude-sonnet-5-5"])) == {:shutdown, 1}
 
       assert_received {:mix_shell, :info, [out]}
-      assert out =~ "anthropic: [api_key: ...]: the key has non-printable characters"
-      assert out =~ "openai: [api_key: ...]: the key has non-printable characters"
+      assert out =~ "anthropic: [api_key: ...] has non-printable characters"
+      assert out =~ "openai: [api_key: ...] has non-printable characters"
       refute out =~ "leak"
     end
   end

@@ -167,13 +167,13 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
       e ->
         Logger.error(
           "#{inspect(agent_module(agents, row))}.after_execution/2 raised: " <>
-            "#{Exception.message(e)} (run: #{row.id})"
+            "#{Clementine.LLM.Transport.message(e)} (run: #{row.id})"
         )
     catch
       kind, reason ->
         Logger.error(
           "#{inspect(agent_module(agents, row))}.after_execution/2 #{kind}: " <>
-            "#{inspect(reason)} (run: #{row.id})"
+            "#{inspect(Clementine.LLM.Transport.safe(reason))} (run: #{row.id})"
         )
     end
 

@@ -90,6 +90,20 @@ defmodule Clementine.Platform do
   its shape), and `inspect/2` on a platform shows only an environment
   variable's name and an `{m, f, a}`'s module and function.
 
+  A credential is checked each time a request resolves it. Whitespace at
+  its ends is trimmed, so a secret file's trailing newline (a Kubernetes
+  secret made with `--from-file`) is no part of the key. What is left
+  must be printable ASCII with no spaces: a key with a control character
+  or a line break inside it fails the request, with an error that names
+  the platform and where the value came from, never the value.
+
+  No request follows a redirect (`Clementine.LLM.Transport`): no
+  provider API redirects, and Req would carry `x-api-key` or `api-key`
+  to the new host. A failed request's error never carries the
+  credential: a transport error is named by its reason
+  (`Request failed: :econnrefused`), and the credential is scrubbed from
+  the provider's answer before it becomes the error.
+
   Bedrock and Foundry are reached with bearer credentials only. AWS SigV4
   signing and Bedrock's InvokeModel API (with its ARN-versioned ids) are
   not built, so Bedrock serves the models its Messages endpoint serves:
@@ -384,14 +398,14 @@ defmodule Clementine.Platform do
   def auth_headers(%__MODULE__{} = platform, protocol) do
     case credential_key(platform, protocol) do
       {:optional, key} ->
-        case resolve(Map.fetch!(platform, key)) do
+        case resolve_credential(Map.fetch!(platform, key)) do
           {:ok, value} -> [header(platform, protocol, key, value)]
           {:none, _why} -> []
           {:error, why} -> raise ArgumentError, unresolved(platform, key, why)
         end
 
       {:required, key} ->
-        case resolve(Map.fetch!(platform, key)) do
+        case resolve_credential(Map.fetch!(platform, key)) do
           {:ok, value} -> [header(platform, protocol, key, value)]
           {_none_or_error, why} -> raise ArgumentError, unresolved(platform, key, why)
         end
@@ -427,9 +441,11 @@ defmodule Clementine.Platform do
   @doc """
   Checks `config :clementine, :platforms`: every entry builds, every app
   name speaks a wire Clementine has, every `{m, f, a}` credential names a
-  function that exists, and none of the app config keys it replaced is
-  still set. Raises `ArgumentError`. `Clementine.Application` calls it at
-  boot.
+  function that exists, every literal credential is one a request could
+  send (`resolve_credential/1`), and none of the app config keys it
+  replaced is still set. Raises `ArgumentError`. `Clementine.Application`
+  calls it at boot. A `{:system, ...}` or `{m, f, a}` credential is
+  resolved per request, never here.
   """
   @spec validate_config!() :: :ok
   def validate_config! do
@@ -437,7 +453,8 @@ defmodule Clementine.Platform do
 
     for {name, _entry} <- config!() do
       with {:ok, platform} <- fetch(name),
-           :ok <- callable(platform) do
+           :ok <- callable(platform),
+           :ok <- literals(platform) do
         :ok
       else
         {:error, message} -> raise ArgumentError, "Invalid :clementine, :platforms: #{message}"
@@ -484,6 +501,28 @@ defmodule Clementine.Platform do
             {:error,
              "#{platform.name}: [#{key}: {#{inspect(module)}, #{inspect(function)}, ...}] names " <>
                "#{inspect(module)}.#{function}/#{length(args)}, which does not exist"}
+          end
+
+        _other ->
+          nil
+      end
+    end)
+  end
+
+  # A literal credential is resolved now, as every request would: one
+  # that is blank or has non-printable characters would fail them all.
+  # Blank is allowed where the credential is optional (a keyless local
+  # server), as a request sends no header for it.
+  defp literals(%__MODULE__{} = platform) do
+    optional? = match?({:optional, _key}, credential_key(platform, :messages))
+
+    Enum.find_value(@credential_keys, :ok, fn key ->
+      case Map.fetch!(platform, key) do
+        literal when is_binary(literal) ->
+          case resolve_credential(literal) do
+            {:ok, _value} -> nil
+            {:none, _why} when optional? -> nil
+            {_none_or_error, why} -> {:error, "#{platform.name}: [#{key}: ...] #{why}"}
           end
 
         _other ->
@@ -732,17 +771,26 @@ defmodule Clementine.Platform do
     do: "config :clementine, :platforms, #{platform.name}: [#{key}: ...] #{why}"
 
   @doc false
-  # A credential's value now, as a request resolves it: `{:ok, value}`,
-  # `{:none, why}` when it has none, or `{:error, why}`. An
-  # {m, f, a} that raises, throws, or exits is an error too, named by
-  # `Mod.fun/arity` and the exception's module or what it did: never its
-  # arguments, its message, or the term it threw, any of which can hold
-  # the key (`mix clementine.models --check`).
+  # A credential's value now, as every request resolves it
+  # (`auth_headers/2`, `mix clementine.models --check`): `{:ok, value}`,
+  # `{:none, why}` when it has none, or `{:error, why}`.
+  #
+  # - An {m, f, a} that raises, throws, or exits is an error, named by
+  #   `Mod.fun/arity` and the exception's module or what it did: never
+  #   its arguments, its message, or the term it threw, any of which can
+  #   hold the key.
+  # - The value is trimmed of whitespace at its ends: a secret file's
+  #   trailing newline (a Kubernetes secret made with `--from-file`) is
+  #   no part of the key. One that is only whitespace has none.
+  # - What is left is printable ASCII without spaces, or an error that
+  #   names where the value came from and never the value: an HTTP
+  #   header cannot carry a control character or a line break, and the
+  #   transport's error for one quotes the header.
   @spec resolve_credential(credential() | nil) ::
           {:ok, String.t()} | {:none, String.t()} | {:error, String.t()}
   def resolve_credential({module, function, args} = credential)
       when is_atom(module) and is_atom(function) and is_list(args) do
-    resolve(credential)
+    credential |> resolve() |> checked(credential)
   rescue
     exception ->
       {:error, "#{call(module, function, args)} raised #{inspect(exception.__struct__)}"}
@@ -751,7 +799,40 @@ defmodule Clementine.Platform do
     :exit, _reason -> {:error, "#{call(module, function, args)} exited"}
   end
 
-  def resolve_credential(credential), do: resolve(credential)
+  def resolve_credential(credential), do: credential |> resolve() |> checked(credential)
+
+  defp checked({:ok, value}, credential) do
+    case Regex.replace(~r/\A\s+|\s+\z/, value, "") do
+      "" ->
+        {:none, blank(credential)}
+
+      trimmed ->
+        if Regex.match?(~r/\A[\x21-\x7E]+\z/, trimmed),
+          do: {:ok, trimmed},
+          else: {:error, unprintable(credential)}
+    end
+  end
+
+  defp checked(other, _credential), do: other
+
+  defp blank({:system, var}),
+    do: "resolved to no value: the environment variable #{var} holds only whitespace"
+
+  defp blank({module, function, args}),
+    do: "resolved to no value: #{call(module, function, args)} returned only whitespace"
+
+  defp blank(_literal), do: "is blank"
+
+  @printable "a credential is printable ASCII with no spaces once its ends are trimmed"
+
+  defp unprintable({:system, var}),
+    do: "has non-printable characters in the environment variable #{var}: #{@printable}"
+
+  defp unprintable({module, function, args}),
+    do:
+      "has non-printable characters in what #{call(module, function, args)} returned: #{@printable}"
+
+  defp unprintable(_literal), do: "has non-printable characters: #{@printable}"
 
   defp call(module, function, args), do: "#{inspect(module)}.#{function}/#{length(args)}"
 

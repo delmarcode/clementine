@@ -36,7 +36,7 @@ defmodule Clementine.LLM.OpenAI do
   @behaviour Clementine.LLM.ClientBehaviour
 
   alias Clementine.{Model, Platform}
-  alias Clementine.LLM.{Cache, Policy, ProviderUsage}
+  alias Clementine.LLM.{Cache, Policy, ProviderUsage, Transport}
   alias Clementine.LLM.Message.Content
   alias Clementine.LLM.Reasoning
   alias Clementine.LLM.ProviderStream
@@ -57,11 +57,13 @@ defmodule Clementine.LLM.OpenAI do
     retry_opts = Application.get_env(:clementine, :retry, [])
     max_attempts = Keyword.get(retry_opts, :max_attempts, 3)
 
-    do_call_with_retry(body, headers, usage_meta(policy), max_attempts, 1)
+    Transport.safely(headers, fn ->
+      do_call_with_retry(body, headers, usage_meta(policy), max_attempts, 1)
+    end)
   end
 
   defp do_call_with_retry(body, headers, usage_meta, max_attempts, attempt) do
-    case Req.post(base_url(), json: body, headers: headers, receive_timeout: 120_000) do
+    case Transport.post(base_url(), headers, json: body, receive_timeout: 120_000) do
       {:ok, %{status: 200, body: resp_body}} ->
         {:ok, parse_response(resp_body, usage_meta)}
 
@@ -99,9 +101,11 @@ defmodule Clementine.LLM.OpenAI do
 
     parser = OpenAIStreamParser.new(usage_meta(policy))
 
-    ProviderStream.new({OpenAIStreamParser, parser}, fn parent, ref ->
-      do_stream_request(body, headers, parent, ref, budget_ends)
-    end)
+    ProviderStream.new(
+      {OpenAIStreamParser, parser},
+      fn parent, ref -> do_stream_request(body, headers, parent, ref, budget_ends) end,
+      secrets: Transport.secrets(headers)
+    )
   end
 
   defp do_stream_request(body, headers, parent, ref, budget_ends) do
@@ -120,9 +124,8 @@ defmodule Clementine.LLM.OpenAI do
     end
 
     result =
-      Req.post(base_url(),
+      Transport.post(base_url(), headers,
         json: body,
-        headers: headers,
         into: callback,
         decode_body: false,
         receive_timeout: remaining_budget(budget_ends)
@@ -175,8 +178,9 @@ defmodule Clementine.LLM.OpenAI do
   # report the provider's actual message, as a raw string — the request
   # sets decode_body: false because Req decoding the accumulated JSON
   # would turn a malformed error body into a Jason.DecodeError that masks
-  # the HTTP status. A 200 body is never buffered — the parser consumes
-  # it as it streams.
+  # the HTTP status (`Clementine.LLM.Transport.failure/2` decodes it where
+  # it is JSON). A 200 body is never buffered — the parser consumes it as
+  # it streams.
   defp accumulate_error_body(%{status: 200} = resp, _data), do: resp
   defp accumulate_error_body(resp, data), do: %{resp | body: resp.body <> data}
 

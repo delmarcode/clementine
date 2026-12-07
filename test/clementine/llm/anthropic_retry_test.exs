@@ -101,7 +101,7 @@ defmodule Clementine.LLM.AnthropicRetryTest do
         Anthropic.stream("claude-sonnet-5", "system", [UserMessage.new("Hi")], [])
         |> Enum.to_list()
 
-      assert {:error, {:api_error, 429, error_body}} in events
+      assert {:error, {:api_error, 429, Jason.decode!(error_body)}} in events
 
       # max_attempts is 3
       assert Agent.get(counter, & &1) == 3

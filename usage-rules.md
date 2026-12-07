@@ -36,7 +36,15 @@ the drain at shutdown.
   on a model. An agent off its vendor's own platform says so with one
   line, `platform: :bedrock`. A short-lived token (Bedrock's 12-hour
   API keys, Entra ID, Vertex OAuth) is an `{module, function, args}`
-  called per request. `Clementine.Platform` has every key.
+  called per request. `Clementine.Platform` has every key. A
+  credential is trimmed at its ends and must be printable ASCII; no
+  provider request follows a redirect, so a `base_url:` proxy answers
+  in place.
+- No error Clementine makes carries a platform credential. A tool's
+  Req or Mint transport exception reaches the model as its type and
+  reason only; anything else a tool returns or raises goes to the
+  model, a third party, as written, so a tool keeps its own secrets out
+  of its results and messages.
 - Leave out what the model's default already says; `max_tokens`
   defaults to `min(16_000, the model's max_output)`, effort to the
   model's own.

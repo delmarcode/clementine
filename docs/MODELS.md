@@ -437,6 +437,49 @@ keys these replaced (`anthropic_api_key`, `anthropic_base_url`,
 `openai_api_key`, `bedrock_region`, `vertex_access_token`, ...) fail
 boot, naming their place under `:platforms`.
 
+**No error carries a credential**, whatever its shape or malformation:
+not `Clementine.Error`'s `message` or `raw`, the stored
+`agent_runs.error`, a log line, or telemetry metadata.
+
+- A credential is checked each time a request resolves it. Whitespace
+  at its ends is trimmed, so a secret file's trailing newline (a
+  Kubernetes secret made with `--from-file`) is no part of the key.
+  What is left must be printable ASCII with no spaces; anything else (a
+  control character, a line break inside it, a non-ASCII character)
+  fails the request with an error that names the platform and where the
+  value came from, never the value. A literal credential is checked at
+  boot too, since every request would fail it; `{:system, ...}` and
+  `{m, f, a}` are resolved per request only.
+- A transport failure is named by its reason's atom
+  (`Request failed: :econnrefused`, `raw: {:request_failed,
+  :econnrefused}`), never by a transport exception's message, which can
+  quote a header's value.
+- Every credential the request sent is scrubbed (`**redacted**`) from
+  the provider's answer before Clementine acts on it: an error body (a
+  streamed one decoded first where it is JSON, so an escaped key is
+  caught), and every event of a stream, not only its errors, object
+  keys included. A field of a shape the API does not document ends the
+  call as an error naming the field's type; a raise on such an answer is
+  named by its module, never its message; a chunk that is not JSON, or
+  tool input that is not an object, is named by where it failed or by
+  its JSON type, never quoted. A refusal's category shows only when it
+  is a plain identifier. Stacktraces Clementine keeps or emits carry
+  each frame's arity, never its arguments. Clementine scrubs whole values and never cuts a key itself; a
+  masked form a provider quotes (OpenAI's 401 shows a key's first and
+  last characters) is left as the provider wrote it.
+- No provider request follows a redirect: Req carries `x-api-key` and
+  `api-key` to a new host. A 3xx is the request's answer, a
+  non-retryable error saying so, with no body kept (it names where it
+  points), and a `base_url:` proxy must answer in place.
+- **A tool's errors.** A tool or a verifier that raises or exits
+  with a Req or Mint transport exception reaches the model, the trace,
+  the run, and the logs as the exception's type and
+  reason (`Tool crashed: Req.HTTPError: invalid_header_value`), never
+  its message, which can quote the tool's own credential. Clementine
+  does not know a tool's secrets: anything else a tool returns, or puts
+  in another exception's message, goes to the model as the tool wrote
+  it.
+
 **Not built.** Bedrock and Foundry are reached with bearer credentials
 only: AWS SigV4 signing, Bedrock's InvokeModel and Converse APIs (and
 their ARN-versioned ids), and IAM role assumption are not built, so
@@ -535,9 +578,9 @@ the Chat Completions platforms have no Models API it reads, so an app
 that reaches Claude only through one of them gets a note that nothing
 was compared, and exit 0. An `api_key:` that gives no usable key (an
 unset variable, a function that raises, throws, or returns no string)
-fails its vendor, as a request would. A key is trimmed (a secret file's
-trailing newline), and one that still holds anything but printable
-ASCII is refused as "the key has non-printable characters". No output,
+fails its vendor, as a request would. A key is trimmed and checked as
+every request checks it ([Platforms and credentials](#platforms-and-credentials)),
+and one with non-printable characters is refused, never sent. No output,
 text or JSON, carries a key, a credential function's arguments, or what
 it raised, and no redirect is followed.
 

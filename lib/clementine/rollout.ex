@@ -1149,8 +1149,8 @@ defmodule Clementine.Rollout do
       %{duration: System.monotonic_time() - started},
       Map.merge(metadata, %{
         kind: kind,
-        reason: reason,
-        stacktrace: stacktrace,
+        reason: Clementine.LLM.Transport.safe(reason),
+        stacktrace: Clementine.Error.arities(stacktrace),
         error_code: :exception,
         currency: nil
       })
@@ -2118,8 +2118,8 @@ defmodule Clementine.Rollout do
       %{duration: System.monotonic_time() - exec.started_at},
       Map.merge(identity(exec), %{
         kind: kind,
-        reason: reason,
-        stacktrace: stacktrace,
+        reason: Clementine.LLM.Transport.safe(reason),
+        stacktrace: Clementine.Error.arities(stacktrace),
         error_kind: :runtime,
         error_code: :exception
       })

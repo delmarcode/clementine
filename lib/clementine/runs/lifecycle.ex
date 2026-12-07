@@ -290,12 +290,12 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     rescue
       e ->
         Logger.error(
-          "#{inspect(host)}.run_committed/2 raised: #{Exception.message(e)} (run: #{run.id})"
+          "#{inspect(host)}.run_committed/2 raised: #{Clementine.LLM.Transport.message(e)} (run: #{run.id})"
         )
     catch
       kind, reason ->
         Logger.error(
-          "#{inspect(host)}.run_committed/2 #{kind}: #{inspect(reason)} (run: #{run.id})"
+          "#{inspect(host)}.run_committed/2 #{kind}: #{inspect(Clementine.LLM.Transport.safe(reason))} (run: #{run.id})"
         )
     end
 
@@ -304,13 +304,13 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     rescue
       e ->
         Logger.error(
-          "#{inspect(host)}.run_transition/2 raised: #{Exception.message(e)} " <>
+          "#{inspect(host)}.run_transition/2 raised: #{Clementine.LLM.Transport.message(e)} " <>
             "(run: #{run.id}, transition: #{transition})"
         )
     catch
       kind, reason ->
         Logger.error(
-          "#{inspect(host)}.run_transition/2 #{kind}: #{inspect(reason)} " <>
+          "#{inspect(host)}.run_transition/2 #{kind}: #{inspect(Clementine.LLM.Transport.safe(reason))} " <>
             "(run: #{run.id}, transition: #{transition})"
         )
     end
