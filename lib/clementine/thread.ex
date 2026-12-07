@@ -104,6 +104,9 @@ defmodule Clementine.Thread do
   - `"actor"`: `[type, id]`, both nonblank, whose authority this one turn
     acts with; the loop's actor otherwise.
 
+  `%{"stop" => id}` is no message to answer but a stop ("Stopping",
+  below).
+
   A message outside this contract fails its step and walks the poison
   path: dead-lettered at the threshold, the thread informed, the next
   message answered. The check is the turn row's own, made at the
@@ -120,6 +123,15 @@ defmodule Clementine.Thread do
   its `Cancelled` completion and answers the next message. On the loop,
   it ends the thread: the turn in flight is cancelled and the messages
   still waiting are kept as dead letters.
+
+  A turn waiting out its retry delay has no run to cancel. Send the
+  thread `%{"stop" => id}` (`Clementine.Runs.send/3`), `id` the turn's
+  message id: a turn waiting on its retry is dropped, so no retry
+  starts, and the thread answers the next message; a running turn is
+  cancelled, as `Clementine.Runs.cancel/1` on it would, and is not
+  retried whatever its end. So a host's stop button can send it
+  whatever the turn is doing. A stop for a message whose turn is not
+  in flight changes nothing.
   """
 
   use Clementine.Loop, key: "thread", state_version: 1, vocabulary: [:turn, :retry]
@@ -143,6 +155,29 @@ defmodule Clementine.Thread do
   end
 
   @impl Clementine.Loop
+  # A stop for the turn in flight: a running turn is cancelled, and one
+  # waiting on its retry is dropped. Anything else is no stop of this
+  # thread's.
+  def handle({:message, %{"stop" => id} = stop}, state) do
+    unless map_size(stop) == 1 and nonblank?(id) do
+      raise ArgumentError,
+            "a thread stop is %{\"stop\" => id}, the id of the message whose turn to " <>
+              "stop, got: #{inspect(stop)}"
+    end
+
+    case state["turn"] do
+      %{"id" => ^id, "phase" => "running"} ->
+        {:ok, put_phase(state, "stopping"), [{:cancel, {:turn, id}}]}
+
+      %{"id" => ^id, "phase" => "retry_wait"} ->
+        {:ok, state, actions} = advance(state)
+        {:ok, state, [{:cancel_timer, {:retry, id}} | actions]}
+
+      _not_in_flight ->
+        {:ok, state, []}
+    end
+  end
+
   def handle({:message, message}, state) do
     message = message!(message)
     {state, message} = identify(state, message)
@@ -171,9 +206,9 @@ defmodule Clementine.Thread do
   end
 
   def handle({:completed, {:turn, id}, result}, %{"turn" => %{"id" => id} = turn} = state) do
-    # A turn cancelled for the message at the head of the queue is over,
-    # and so is one retried once already.
-    retry = if turn["phase"] != "interrupting" and not turn["retried"], do: retry(result, state)
+    # A turn cancelled for the message at the head of the queue, or
+    # stopped, is over, and so is one retried once already.
+    retry = if turn["phase"] == "running" and not turn["retried"], do: retry(result, state)
 
     case retry do
       :later ->
@@ -446,6 +481,9 @@ defmodule Clementine.Thread do
       end
     end
 
+    defp stop?(%{"stop" => _id}), do: true
+    defp stop?(_message), do: false
+
     defp stored_state(%AgentRun{envelope: nil}), do: nil
 
     defp stored_state(%AgentRun{envelope: data}) do
@@ -463,7 +501,7 @@ defmodule Clementine.Thread do
     defp pending_ids(loop_id, seq) do
       loop_id
       |> Clementine.Runs.pending(limit: @pending_window)
-      |> Enum.filter(&(&1.input.kind == :message))
+      |> Enum.filter(&(&1.input.kind == :message and not stop?(&1.input.payload)))
       |> Enum.map_reduce(seq, fn stored, seq ->
         case stored.input.payload do
           %{"id" => id} when not is_nil(id) -> {id, seq}

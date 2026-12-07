@@ -430,6 +430,10 @@ the message.
 - `Runs.cancel/1` on the turn (`Runs.active(subject)`) stops it and the
   thread answers the next message; on the loop, it ends the thread,
   cancels the turn in flight, and keeps queued messages as dead letters.
+  A turn waiting out its retry delay has no run: send the thread
+  `%{"stop" => message_id}` (`send/3`), which drops the retry, or
+  cancels the turn if it runs (and it is not retried). A stop button can
+  always send that.
   Both outside a transaction. Deleting the thread is `Runs.cancel(loop.id)`,
   then `Runs.purge(subject)` once the loop has ended.
 - A turn's end is one rule, whichever way it comes. A turn cancelled in

@@ -467,6 +467,55 @@ defmodule Clementine.ThreadTest do
                Thread.handle({:completed, {:turn, "m3"}, Result.completed(output: "ok")}, state)
     end
 
+    test "a stop drops a turn waiting on its retry, and the queue moves" do
+      state = idle()
+      {:ok, state, _} = Thread.handle({:message, message("m1", "one")}, state)
+      {:ok, state, []} = Thread.handle({:message, message("m2", "two")}, state)
+
+      {:ok, state, [{:timer, {:retry, "m1"}, 60_000}]} =
+        Thread.handle({:completed, {:turn, "m1"}, overloaded(effects?: true)}, state)
+
+      assert {:ok, state, [{:cancel_timer, {:retry, "m1"}}, {:run, {:turn, "m2"}, _}]} =
+               Thread.handle({:message, %{"stop" => "m1"}}, state)
+
+      assert state["turn"]["id"] == "m2"
+      assert {:ok, ^state, []} = Thread.handle({:elapsed, {:retry, "m1"}}, state)
+
+      # With nothing queued, the thread is idle.
+      {:ok, state, _} = Thread.handle({:message, message("m3", "three")}, idle())
+
+      {:ok, state, _} =
+        Thread.handle({:completed, {:turn, "m3"}, overloaded(effects?: false)}, state)
+
+      assert {:ok, %{"turn" => nil}, [{:cancel_timer, {:retry, "m3"}}]} =
+               Thread.handle({:message, %{"stop" => "m3"}}, state)
+    end
+
+    test "a stop cancels a running turn, which is not retried whatever its end" do
+      {:ok, state, _} = Thread.handle({:message, message("m1", "one")}, idle())
+
+      assert {:ok, state, [{:cancel, {:turn, "m1"}}]} =
+               Thread.handle({:message, %{"stop" => "m1"}}, state)
+
+      assert state["turn"]["phase"] == "stopping"
+
+      # A second stop, or one for another message, changes nothing.
+      assert {:ok, ^state, []} = Thread.handle({:message, %{"stop" => "m1"}}, state)
+      assert {:ok, ^state, []} = Thread.handle({:message, %{"stop" => "other"}}, state)
+
+      # It failed retryably before the cancel landed: still over.
+      assert {:ok, %{"turn" => nil}, []} =
+               Thread.handle({:completed, {:turn, "m1"}, overloaded(effects?: false)}, state)
+    end
+
+    test "a malformed stop raises, toward the poison path" do
+      for stop <- [%{"stop" => ""}, %{"stop" => nil}, %{"stop" => "m1", "prompt" => "hi"}] do
+        assert_raise ArgumentError, ~r/thread stop/, fn ->
+          Thread.handle({:message, stop}, idle())
+        end
+      end
+    end
+
     test "a completion for a turn the thread no longer tracks changes nothing" do
       {:ok, state, _} = Thread.handle({:message, message("m1", "one")}, idle())
 
