@@ -359,13 +359,16 @@ defmodule Clementine.Thread do
 
   # The child: the agent, the prompt, the message's metadata on the row,
   # and its actor when it names one. Subject and actor otherwise default
-  # to the loop's own.
-  defp run(state, %{"id" => id, "message" => message}) do
+  # to the loop's own. A retry continues from what the attempt before it
+  # kept.
+  defp run(state, %{"id" => id, "message" => message} = turn) do
     child = %{
       "agent" => state["agent"],
       "prompt" => message["prompt"],
       "metadata" => Map.get(message, "metadata", %{})
     }
+
+    child = if turn["retried"], do: Map.put(child, "continue", true), else: child
 
     child =
       case Map.get(message, "actor") do

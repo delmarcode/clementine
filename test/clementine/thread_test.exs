@@ -356,7 +356,7 @@ defmodule Clementine.ThreadTest do
       {:ok, state, [{:run, {:turn, "m1"}, _}]} =
         Thread.handle({:message, message("m1", "one")}, idle())
 
-      assert {:ok, state, [{:run, {:turn, "m1"}, %{"prompt" => "one"}}]} =
+      assert {:ok, state, [{:run, {:turn, "m1"}, %{"prompt" => "one", "continue" => true}}]} =
                Thread.handle({:completed, {:turn, "m1"}, died(effects?: false)}, state)
 
       assert state["turn"]["retried"] == true
@@ -387,7 +387,10 @@ defmodule Clementine.ThreadTest do
         {overloaded(effects?: true), retry_later},
         {overloaded(effects?: nil), retry_later},
         {died(effects?: false),
-         [{:run, {:turn, "m1"}, %{"agent" => "chat", "metadata" => %{}, "prompt" => "one"}}]},
+         [
+           {:run, {:turn, "m1"},
+            %{"agent" => "chat", "metadata" => %{}, "prompt" => "one", "continue" => true}}
+         ]},
         # The reaper kept no steps: running it again sends another.
         {died(effects?: true), []},
         # A lifecycle that did not say whether the run had effects.

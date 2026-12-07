@@ -135,6 +135,20 @@ defmodule Clementine.Runs.ThreadTest do
     def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
   end
 
+  defmodule Rearm do
+    @moduledoc false
+    # A controller that runs whatever child a message names, under the
+    # message's tag: a tag re-armed for new work, or for a retry.
+    use Clementine.Loop, key: "test_rearm", vocabulary: [:job]
+
+    def init(_args), do: {:ok, %{}, []}
+
+    def handle({:message, %{"tag" => id, "child" => child}}, state),
+      do: {:ok, state, [{:run, {:job, id}, child}]}
+
+    def handle(_input, state), do: {:ok, state, []}
+  end
+
   defmodule Sender do
     @moduledoc false
     # A task whose one tool has effects: what a turn asks to send.
@@ -642,7 +656,8 @@ defmodule Clementine.Runs.ThreadTest do
 
     setup do
       start_supervised!(
-        {Clementine, repo: TestRepo, agents: [Assistant, Thread], host: Clementine.RunsCase.Host}
+        {Clementine,
+         repo: TestRepo, agents: [Assistant, Thread, Rearm], host: Clementine.RunsCase.Host}
       )
 
       :ok
@@ -670,13 +685,15 @@ defmodule Clementine.Runs.ThreadTest do
       assert_received {:run_finished, %AgentRun{id: ^turn_id},
                        %Result.Failed{error: %Error{retryable?: true}, effects?: true} = failed}
 
-      # The row keeps the steps for the retry to continue from.
+      # The row keeps the steps for the retry to continue from, and the
+      # retry's row says it continues.
       assert %AgentRun{result: %{"messages" => [_, _, _]}} = Runs.get(turn.id)
 
       # The retry's request is the message, then the send and its result,
       # closed by the attempt's empty turn: no second prompt. The strict
       # fake passes it, the send's thinking replayed.
       retry = retry!(loop, "m1", turn)
+      assert %AgentRun{input: %{"continue" => true}} = retry
       claude_turn_seen([{:thinking, "Sent already."}, {:text, "I emailed you: it shipped."}])
       assert :ok = perform_job(Worker, %{"run_id" => retry.id})
       refute_received {:sent, _again}
@@ -788,6 +805,46 @@ defmodule Clementine.Runs.ThreadTest do
                for(%ToolResultMessage{} = m <- Enum.map(history, &Message.from_map/1), do: m)
 
       next_turn!(loop, history)
+    end
+
+    test "a loop's child under a re-armed tag starts fresh unless it says \"continue\": " <>
+           "the same tag is no lineage" do
+      {:ok, loop} = Runs.start_loop(Rearm, %{}, subject: {"conversation", 45})
+      first = rearm!(loop, %{"agent" => "test_thread_assistant", "prompt" => "Send the reply."})
+      claude_turn([{:tool_use, "toolu_1", "send_email", %{"body" => "Hi."}}], [])
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => first.id})
+      assert_received {:sent, "Hi."}
+      assert %AgentRun{status: "failed", result: %{"messages" => [_, _, _]}} = Runs.get(first.id)
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+      # New work under the same tag reads none of it.
+      fresh = rearm!(loop, %{"agent" => "test_thread_assistant", "prompt" => "Something new."})
+      claude_turn_seen([{:text, "New."}])
+      assert :ok = perform_job(Worker, %{"run_id" => fresh.id})
+      assert_received {:request, [%UserMessage{content: "Something new."}]}
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+      # A child that says it continues reads the steps the tag's earlier
+      # children kept.
+      child = %{
+        "agent" => "test_thread_assistant",
+        "prompt" => "Send the reply.",
+        "continue" => true
+      }
+
+      again = rearm!(loop, child)
+      claude_turn_seen([{:text, "Sent before."}])
+      assert :ok = perform_job(Worker, %{"run_id" => again.id})
+      refute_received {:sent, _again}
+
+      assert_received {:request,
+                       [
+                         %UserMessage{content: "Send the reply."},
+                         %AssistantMessage{content: [%Content.ToolUse{id: "toolu_1"}]},
+                         %ToolResultMessage{},
+                         %AssistantMessage{content: []}
+                       ]}
     end
 
     test "a retry the deploy drains continues again from its checkpoint, and its result " <>
@@ -1026,6 +1083,14 @@ defmodule Clementine.Runs.ThreadTest do
     assert {:ok, %AgentRun{status: "queued"} = retry} = Runs.child(loop.id, {:turn, id})
     assert retry.id != first.id
     retry
+  end
+
+  # Has the Rearm loop run `child` under {:job, "1"}: its row, queued.
+  defp rearm!(loop, child) do
+    {:ok, :appended} = Runs.send(loop.id, %{"tag" => "1", "child" => child})
+    assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+    {:ok, %AgentRun{status: "queued"} = run} = Runs.child(loop.id, {:job, "1"})
+    run
   end
 
   # The thread as a host stores it: the user's message, then each run's

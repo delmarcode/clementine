@@ -290,13 +290,18 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     defp resolve(_host, _callback, _type, _id), do: {:ok, nil}
 
-    # A child its loop runs again under the same tag (a thread's retry)
-    # continues from the steps its earlier attempts kept, oldest first:
-    # the same ones at every claim, a resume's included, since an ended
-    # run never changes and the tag holds one live child at a time. Each
-    # attempt's own steps are on its row (Clementine.Runs.Lifecycle), so
-    # nothing in them runs again and nothing is stored twice.
-    defp continues(%Config{repo: repo}, %AgentRun{parent_id: parent_id} = row)
+    # A child its loop started to continue its tag's earlier children
+    # (`"continue": true`, a thread's retry) goes on from the steps they
+    # kept, oldest first: the same ones at every claim, a resume's
+    # included, since an ended run never changes and the tag holds one
+    # live child at a time. Each one's steps are on its row
+    # (Clementine.Runs.Lifecycle), so nothing in them runs again and
+    # nothing is stored twice. Tag equality alone is no lineage: a loop
+    # may re-arm a tag for new work.
+    defp continues(
+           %Config{repo: repo},
+           %AgentRun{parent_id: parent_id, input: %{"continue" => true}} = row
+         )
          when is_binary(parent_id) do
       from(r in AgentRun,
         where: r.parent_id == ^parent_id and r.id != ^row.id,

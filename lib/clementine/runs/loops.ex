@@ -396,7 +396,9 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
                metadata: child_metadata!(child, tag)
              ) do
           {:ok, attrs} ->
-            Map.merge(attrs, %{parent_id: loop.id, tag_kind: tag_kind, tag_id: tag_id})
+            attrs
+            |> Map.merge(%{parent_id: loop.id, tag_kind: tag_kind, tag_id: tag_id})
+            |> put_continue(child, tag)
 
           {:error, :subject_required} ->
             raise ArgumentError,
@@ -488,6 +490,22 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
         other ->
           raise ArgumentError,
                 "child #{inspect(tag)} has a malformed #{inspect(key)}: #{inspect(other)}"
+      end
+    end
+
+    # A child that continues its tag's earlier children (a retry) says so
+    # on its row, where the worker reads it at every claim.
+    defp put_continue(attrs, child, tag) do
+      case Map.get(child, "continue", false) do
+        false ->
+          attrs
+
+        true ->
+          Map.update!(attrs, :input, &Map.put(&1, "continue", true))
+
+        other ->
+          raise ArgumentError,
+                "child #{inspect(tag)} has a malformed \"continue\": #{inspect(other)}"
       end
     end
 

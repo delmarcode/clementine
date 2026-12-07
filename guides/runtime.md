@@ -936,8 +936,8 @@ a sweep, a burst that outgrows the queue, the reaper, and the drain.
 - **Retries.** None (`max_attempts: 1`): a failed or interrupted run may
   already have acted. The reaper interrupts; only the drain requeues,
   from what the run settled. A loop's retry (a thread's) is a new run
-  under the same tag, which continues from the steps the runs before
-  it kept.
+  under the same tag, started with `"continue": true`, which continues
+  from the steps the runs before it kept.
 
 ## Moving from a copied runtime
 

@@ -79,7 +79,10 @@ default, after `"retry_after_ms"`, or `"surface"`), and
 `"retry_interrupted"` (one immediate retry of a turn whose node died
 before it had effects). A retry continues the turn from the steps the
 failed run kept, so it never repeats a sent email, and runs only on an
-error a retry gets past, never a refusal. Start it, feed it, and read
+error a retry gets past, never a refusal. A controller of your own
+retries the same way: `{:run, tag, child}` with `"continue": true` in
+`child` goes on from the steps the earlier children under `tag` kept;
+without it, a re-armed tag starts fresh. Start it, feed it, and read
 its turns back:
 
 <!-- guide-sample: parse-only -->

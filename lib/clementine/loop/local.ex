@@ -174,14 +174,23 @@ defmodule Clementine.Loop.Local do
 
       %Facts{} = child ->
         {:ok, %Rollout{} = rollout} = build_child(child, tag, child_args, store)
-        rollout = continue_from(rollout, kept_before(store, child_ref))
+        rollout = continue_from(rollout, child_args, store, child_ref)
         run_child(store, Run.new(ref: child_ref, rollout: rollout))
     end
   end
 
-  # A child its loop runs again under the same tag (a thread's retry)
-  # continues from the steps its earlier attempts kept, oldest first, as
-  # on the runtime (Clementine.Runs.Worker).
+  # A child its loop started to continue its tag's earlier children
+  # (`"continue": true`, a thread's retry) goes on from the steps they
+  # kept, oldest first, as on the runtime (Clementine.Runs.Worker).
+  defp continue_from(%Rollout{} = rollout, %{"continue" => true}, store, child_ref) do
+    case kept_before(store, child_ref) do
+      [] -> rollout
+      kept -> %{rollout | continues: kept}
+    end
+  end
+
+  defp continue_from(%Rollout{} = rollout, _child_args, _store, _child_ref), do: rollout
+
   defp kept_before(store, child_ref) do
     Agent.get(store, fn state ->
       %{loop_ref: loop_ref, tag_key: tag_key} = Map.fetch!(state.children_meta, child_ref)
@@ -194,9 +203,6 @@ defmodule Clementine.Loop.Local do
           do: message
     end)
   end
-
-  defp continue_from(%Rollout{} = rollout, []), do: rollout
-  defp continue_from(%Rollout{} = rollout, kept), do: %{rollout | continues: kept}
 
   defp run_child(store, %Run{} = run) do
     outcome =

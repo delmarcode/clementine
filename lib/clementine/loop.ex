@@ -68,7 +68,11 @@ defmodule Clementine.Loop do
   integer id. One live child per tag; the tag re-arms once the child is
   terminal. `child` is a JSON map: `"agent"` (an agent key from the child
   spec), `"prompt"`, and optionally `"subject"` and `"actor"` as
-  `[type, id]` (both default to the loop's own) and `"metadata"`. A
+  `[type, id]` (both default to the loop's own), `"metadata"`, and
+  `"continue": true`, which makes the child a retry: it goes on from the
+  steps the earlier children under its tag kept, after its prompt,
+  rather than start over (`Clementine.Rollout.new/1`'s `:continues`).
+  Without it, a child re-arming a tag starts fresh. A
   child's `{:completed, tag, result}` carries no transcript: a
   `Completed`'s output, stop reason, and usage, a `Failed`'s error and
   usage, and on a `Failed` or `Interrupted` the run's effect fence
