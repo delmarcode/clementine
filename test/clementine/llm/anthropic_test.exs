@@ -633,7 +633,8 @@ defmodule Clementine.LLM.AnthropicTest do
       events =
         Anthropic.stream(@model, "system", [UserMessage.new("Hi")], []) |> Enum.to_list()
 
-      assert [{:error, {:api_error, 404, ^error_body}}] = events
+      assert [{:error, {:api_error, 404, decoded}}] = events
+      assert decoded == Jason.decode!(error_body)
     end
   end
 

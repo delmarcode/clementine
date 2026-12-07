@@ -432,6 +432,33 @@ defmodule Clementine.PlatformTest do
       assert :ok = Platform.validate_config!()
     end
 
+    test "a literal credential no request could send fails boot, never printing it" do
+      for {literal, why} <- [
+            {"  \n", "is blank"},
+            {"sk-ant-Zq7LEAKa\nWx9CANARYb", "has non-printable characters"}
+          ] do
+        put(anthropic: [api_key: literal])
+        error = assert_raise ArgumentError, &Platform.validate_config!/0
+
+        assert error.message =~
+                 "Invalid :clementine, :platforms: anthropic: [api_key: ...] #{why}"
+
+        refute error.message =~ "LEAK"
+      end
+
+      # Trimmed, it is sendable; blank where a credential is optional
+      # sends no header; and an environment variable or a function is
+      # resolved per request, never at boot.
+      put(
+        anthropic: [api_key: "sk-ant-literal\n"],
+        openai_compatible: [base_url: "http://localhost:1/v1", api_key: " "],
+        openai: [api_key: {:system, "CLEMENTINE_PLATFORM_TEST_UNSET"}],
+        bedrock: [region: "us-east-1", api_key: {__MODULE__, :returns, ["bad\nvalue"]}]
+      )
+
+      assert :ok = Platform.validate_config!()
+    end
+
     test "an app config key the platforms replaced fails every request too" do
       put(anthropic: [api_key: "k", base_url: "http://localhost:1"])
       Application.put_env(:clementine, :anthropic_base_url, "http://localhost:2")

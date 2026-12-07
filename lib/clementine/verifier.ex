@@ -113,10 +113,10 @@ defmodule Clementine.Verifier do
       verifier.verify(result, context)
     rescue
       e ->
-        {:retry, "Verifier crashed: #{Exception.message(e)}"}
+        {:retry, "Verifier crashed: #{Clementine.LLM.Transport.message(e)}"}
     catch
       :exit, reason ->
-        {:retry, "Verifier exited: #{inspect(reason)}"}
+        {:retry, "Verifier exited: #{inspect(Clementine.LLM.Transport.safe(reason))}"}
 
       kind, reason ->
         {:retry, "Verifier error (#{kind}): #{inspect(reason)}"}

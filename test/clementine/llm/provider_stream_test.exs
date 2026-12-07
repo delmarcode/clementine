@@ -11,6 +11,13 @@ defmodule Clementine.LLM.ProviderStreamTest do
     end
   end
 
+  # Raises on a chunk it cannot read, quoting it, as a parser meeting a
+  # field of an unexpected shape does (a BadMapError on a string).
+  defmodule RaisingParser do
+    def new, do: []
+    def parse(_parser, data), do: {[Map.fetch!(data, "type")], []}
+  end
+
   test "starts the request worker lazily when the stream is consumed" do
     test = self()
 
@@ -152,5 +159,40 @@ defmodule Clementine.LLM.ProviderStreamTest do
       end)
 
     assert Task.await(task) == [{:signal, {:clementine, :lease_lost, :fake_lease}}]
+  end
+
+  test "a parser that raises on a chunk ends the stream with the raise, the credential " <>
+         "scrubbed before its message is computed" do
+    key = Clementine.Test.CredentialLeak.key()
+    # Long enough that inspect inside the message would cut the key.
+    chunk = String.duplicate("x", 5000) <> key
+
+    stream =
+      ProviderStream.new(
+        RaisingParser,
+        fn consumer, ref ->
+          send(consumer, {ref, {:data, chunk}})
+          Process.sleep(:infinity)
+        end,
+        secrets: [key]
+      )
+
+    assert [{:error, {:llm_exception, %{message: message}} = reason}] = Enum.to_list(stream)
+    Clementine.Test.CredentialLeak.refute_leak(reason)
+    assert message =~ "expected a map"
+  end
+
+  test "a request that raises quoting the credential is scrubbed before its message" do
+    key = Clementine.Test.CredentialLeak.key()
+
+    stream =
+      ProviderStream.new(
+        TestParser,
+        fn _consumer, _ref -> raise ArgumentError, String.duplicate("x", 5000) <> key end,
+        secrets: [key]
+      )
+
+    assert [{:error, {:llm_exception, _info} = reason}] = Enum.to_list(stream)
+    Clementine.Test.CredentialLeak.refute_leak(reason)
   end
 end

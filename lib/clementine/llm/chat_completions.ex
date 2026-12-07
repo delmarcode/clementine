@@ -77,12 +77,11 @@ defmodule Clementine.LLM.ChatCompletions do
     retry_opts = Application.get_env(:clementine, :retry, [])
     max_attempts = Keyword.get(retry_opts, :max_attempts, 3)
 
-    case Transport.safely(headers, fn ->
-           do_call_with_retry(url, body, headers, max_attempts, 1)
-         end) do
-      {:ok, resp_body} -> {:ok, parse_response(resp_body, usage_meta(resolved))}
-      error -> error
-    end
+    # The answer is parsed inside, so a raise on what it holds is scrubbed.
+    Transport.safely(headers, fn ->
+      with {:ok, resp_body} <- do_call_with_retry(url, body, headers, max_attempts, 1),
+           do: {:ok, parse_response(resp_body, usage_meta(resolved))}
+    end)
   end
 
   defp do_call_with_retry(url, body, headers, max_attempts, attempt) do
@@ -209,8 +208,9 @@ defmodule Clementine.LLM.ChatCompletions do
   # report the provider's actual message, as a raw string — the request
   # sets decode_body: false because Req decoding the accumulated JSON
   # would turn a malformed error body into a Jason.DecodeError that masks
-  # the HTTP status. A 200 body is never buffered — the parser consumes
-  # it as it streams.
+  # the HTTP status (`Clementine.LLM.Transport.failure/2` decodes it where
+  # it is JSON). A 200 body is never buffered — the parser consumes it as
+  # it streams.
   defp accumulate_error_body(%{status: 200} = resp, _data), do: resp
   defp accumulate_error_body(resp, data), do: %{resp | body: resp.body <> data}
 

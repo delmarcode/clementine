@@ -262,24 +262,18 @@ defmodule Clementine.Error do
   """
   @spec from_exception(:error | :exit | :throw, term(), Exception.stacktrace()) :: t()
   def from_exception(:error, exception, stacktrace) when is_exception(exception) do
-    {exception, message} =
-      if Clementine.LLM.Transport.transport_exception?(exception) do
-        safe = Clementine.LLM.Transport.safe_exception(exception)
-        {safe, "#{inspect(safe.__struct__)}: #{safe.reason}"}
-      else
-        {exception, Exception.message(exception)}
-      end
-
     %__MODULE__{
       kind: :runtime,
       code: :exception,
-      message: message,
+      message: Clementine.LLM.Transport.message(exception),
       retryable?: false,
-      raw: {:error, exception, stacktrace}
+      raw: {:error, Clementine.LLM.Transport.safe_exception(exception), stacktrace}
     }
   end
 
   def from_exception(kind, reason, stacktrace) do
+    reason = Clementine.LLM.Transport.safe(reason)
+
     %__MODULE__{
       kind: :runtime,
       code: :exception,

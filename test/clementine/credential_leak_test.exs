@@ -22,6 +22,32 @@ defmodule Clementine.CredentialLeakTest do
       instructions: "Screen the message."
   end
 
+  # A tool whose own HTTP call fails on its own malformed key, the way
+  # Req.post! raises it: Mint's reason quotes the header's value.
+  defmodule Fetch do
+    use Clementine.Tool,
+      name: "fetch_status",
+      description: "Fetches a status.",
+      parameters: [how: [type: :string, required: true]]
+
+    @impl true
+    def run(%{how: "raise"}, _context), do: raise(failure())
+    def run(%{how: "exit"}, _context), do: exit({failure(), :during_fetch})
+
+    defp failure do
+      key = Clementine.Test.CredentialLeak.key() <> "\n"
+      %Req.HTTPError{protocol: :http1, reason: {:invalid_header_value, "x-api-key", key}}
+    end
+  end
+
+  defmodule Fetcher do
+    use Clementine.Agent,
+      key: "credential_leak_fetcher",
+      model: "claude-sonnet-5-5",
+      instructions: "Fetch the status.",
+      tools: [Clementine.CredentialLeakTest.Fetch]
+  end
+
   @env "CLEMENTINE_CREDENTIAL_LEAK_TEST_KEY"
   @events [
     [:clementine, :rollout, :start],
@@ -171,6 +197,52 @@ defmodule Clementine.CredentialLeakTest do
       assert log =~ "[Clementine] LLM call failed"
       assert Enum.any?(events, &match?({[:clementine, :llm, :exception], _, _}, &1))
       refute_received :sent
+    end
+  end
+
+  for {how, said} <- [
+        {"raise", "Tool crashed: Req.HTTPError: invalid_header_value"},
+        {"exit",
+         "{%Req.HTTPError{protocol: :http1, reason: :invalid_header_value}, :during_fetch}"}
+      ] do
+    test "a tool's own transport exception (#{how}) reaches the model, the run, its logs, and " <>
+           "its telemetry as its type and reason, never the key it quotes",
+         %{bypass: bypass, base: base} do
+      test = self()
+
+      Clementine.TestPlatforms.put(
+        anthropic: [api_key: "sk-ant-the-platforms-own", base_url: base]
+      )
+
+      turns = :counters.new(1, [])
+
+      Bypass.expect(bypass, "POST", "/v1/messages", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        :counters.add(turns, 1, 1)
+
+        stream =
+          case :counters.get(turns, 1) do
+            1 ->
+              Fixtures.sse_tool_use_stream("fetch_status", %{"how" => unquote(how)})
+
+            _second ->
+              send(test, {:second_request, body})
+              Fixtures.sse_text_stream("The status could not be read.")
+          end
+
+        conn
+        |> Plug.Conn.put_resp_content_type("text/event-stream")
+        |> Plug.Conn.resp(200, stream)
+      end)
+
+      assert {{:ok, %Result.Completed{} = result}, _log, _events} =
+               observed(fn -> Clementine.run(Fetcher, "Status?") end)
+
+      # What went to the provider, a third party, as the tool's result.
+      assert_received {:second_request, body}
+      refute_leak(body)
+      assert body =~ Jason.encode!(unquote(said)) |> String.trim("\"")
+      refute_leak(result.messages)
     end
   end
 end

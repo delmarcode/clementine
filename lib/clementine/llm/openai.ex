@@ -178,8 +178,9 @@ defmodule Clementine.LLM.OpenAI do
   # report the provider's actual message, as a raw string — the request
   # sets decode_body: false because Req decoding the accumulated JSON
   # would turn a malformed error body into a Jason.DecodeError that masks
-  # the HTTP status. A 200 body is never buffered — the parser consumes
-  # it as it streams.
+  # the HTTP status (`Clementine.LLM.Transport.failure/2` decodes it where
+  # it is JSON). A 200 body is never buffered — the parser consumes it as
+  # it streams.
   defp accumulate_error_body(%{status: 200} = resp, _data), do: resp
   defp accumulate_error_body(resp, data), do: %{resp | body: resp.body <> data}
 

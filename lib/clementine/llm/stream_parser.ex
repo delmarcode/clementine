@@ -126,12 +126,9 @@ defmodule Clementine.LLM.StreamParser do
     %{
       "type" => "stream_parse_error",
       "message" => message,
-      "reason" => exception_message(reason)
+      "reason" => Clementine.LLM.Transport.json_failure(reason)
     }
   end
-
-  defp exception_message(%_{} = reason), do: Exception.message(reason)
-  defp exception_message(reason), do: inspect(reason)
 
   # Enrich raw events with tracked state: attaches the open call's id to
   # input_json_delta, and keeps a server tool's input apart from a client

@@ -9,7 +9,7 @@ defmodule Clementine.LLM.TransportTest do
 
   alias Clementine.LLM.{Anthropic, ChatCompletions, OpenAI, Transport}
   alias Clementine.LLM.Message.UserMessage
-  alias Clementine.Platform
+  alias Clementine.{Platform, TestPlatforms}
 
   @deepseek "deepseek/deepseek-v3.2"
 
@@ -118,19 +118,114 @@ defmodule Clementine.LLM.TransportTest do
       assert reason == %{"type" => "invalid_request_error", "message" => "rejected **redacted**"}
     end
 
-    test "into a malformed stream chunk the parser reports", %{bypass: bypass} do
-      Bypass.expect_once(bypass, "POST", "/api/v1/chat/completions", fn conn ->
-        [sent] = Plug.Conn.get_req_header(conn, "authorization")
+    test "into a malformed stream chunk the parser reports, short or long", %{bypass: bypass} do
+      for pad <- [0, 4070] do
+        # At 4070, the key straddles inspect's 4096-character cut, which
+        # once left its first half in the error.
+        Bypass.expect_once(bypass, "POST", "/api/v1/chat/completions", fn conn ->
+          [sent] = Plug.Conn.get_req_header(conn, "authorization")
+          chunk = "{not json " <> String.duplicate("a", pad) <> sent
 
+          conn
+          |> Plug.Conn.put_resp_content_type("text/event-stream")
+          |> Plug.Conn.resp(200, "data: #{chunk}\n\n")
+        end)
+
+        reason = refute_leak(failure(ChatCompletions, @deepseek, [], :stream))
+
+        assert %{"type" => "stream_parse_error", "reason" => "invalid JSON at byte " <> _} =
+                 reason
+      end
+    end
+
+    test "JSON-escaped, in a streamed error body: the body is decoded, then scrubbed",
+         %{bypass: bypass} do
+      # A Bedrock key is base64, and a server may escape its slashes.
+      TestPlatforms.put(anthropic: [api_key: key("/"), base_url: base(bypass)])
+      escaped = String.replace(key("/"), "/", "\\/")
+
+      Bypass.expect_once(bypass, "POST", "/v1/messages", fn conn ->
         conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.resp(200, "data: {not json #{sent}\n\n")
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.resp(
+          401,
+          ~s({"type":"error","error":{"type":"authentication_error","message":"bad key #{escaped}"}})
+        )
       end)
 
-      reason = refute_leak(failure(ChatCompletions, @deepseek, [], :stream))
-      assert %{"type" => "stream_parse_error"} = reason
+      reason = refute_leak(failure(Anthropic, "claude-sonnet-5-5", [], :stream))
+      assert Clementine.Error.normalize(reason).message == "bad key **redacted**"
+    end
+
+    # {label, client, model, opts, path, mode, body}: an answer of a shape
+    # the client does not expect, which makes it raise quoting the field.
+    @raising [
+      {"Messages", Anthropic, "claude-sonnet-5-5", [], "/v1/messages", :call,
+       &__MODULE__.content_is/1},
+      {"Responses", OpenAI, "gpt-6.1-sol", [], "/v1/responses", :stream,
+       &__MODULE__.response_is/1},
+      {"Chat Completions", ChatCompletions, @deepseek, [], "/api/v1/chat/completions", :call,
+       &__MODULE__.choices_are/1},
+      {"Chat Completions", ChatCompletions, @deepseek, [], "/api/v1/chat/completions", :stream,
+       &__MODULE__.choices_chunk/1}
+    ]
+
+    for {label, client, model, opts, path, mode, body} <- @raising do
+      test "into an answer that makes the client raise: #{label}, #{mode}", %{bypass: bypass} do
+        body = unquote(body)
+
+        Bypass.expect_once(bypass, "POST", unquote(path), fn conn ->
+          sent = conn.req_headers |> Map.new() |> credential()
+          {type, payload} = body.(sent)
+
+          conn
+          |> Plug.Conn.put_resp_content_type(type)
+          |> Plug.Conn.resp(200, payload)
+        end)
+
+        reason = failure(unquote(client), unquote(model), unquote(opts), unquote(mode))
+
+        assert {:llm_exception, %{message: message}} = refute_leak(reason)
+        # The raise quoted the key, and was scrubbed before its message.
+        assert message =~ "**redacted**"
+      end
+    end
+
+    test "into a binding report: logged as counts and plain identifiers only" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Clementine.LLM.Anthropic.Binding.report(%{
+            "input_transformations" => [
+              %{"type" => %{"echo" => key()}, "reason" => key()},
+              %{"type" => "thinking_dropped", "reason" => "prefix_mismatch"},
+              key()
+            ]
+          })
+        end)
+
+      refute_leak(log)
+      assert log =~ "1 thinking_dropped:prefix_mismatch"
+      assert log =~ "2 other:other"
     end
   end
+
+  def content_is(sent),
+    do: {"application/json", Jason.encode!(%{"content" => sent, "stop_reason" => "end_turn"})}
+
+  def response_is(sent) do
+    event = %{"type" => "response.completed", "response" => sent}
+    {"text/event-stream", "event: response.completed\ndata: #{Jason.encode!(event)}\n\n"}
+  end
+
+  def choices_are(sent), do: {"application/json", Jason.encode!(%{"choices" => [sent]})}
+
+  def choices_chunk(sent),
+    do: {"text/event-stream", "data: #{Jason.encode!(%{"choices" => [sent]})}\n\n"}
+
+  defp credential(headers),
+    do: headers["x-api-key"] || headers["api-key"] || headers["authorization"]
+
+  defp base(bypass), do: "http://localhost:#{bypass.port}"
 
   describe "a transport error" do
     for {label, client, model, opts, _path} <- @clients, mode <- [:call, :stream] do
@@ -197,12 +292,13 @@ defmodule Clementine.LLM.TransportTest do
             "location",
             "http://127.0.0.1:#{elsewhere.port}#{unquote(path)}"
           )
-          |> Plug.Conn.resp(unquote(status), "")
+          |> Plug.Conn.resp(unquote(status), "Moved to /v1/elsewhere?token=Zq7LEAKa-Wx9CANARYb")
         end)
 
         reason = failure(unquote(client), unquote(model), unquote(opts), unquote(mode))
 
-        assert {:api_error, unquote(status), _body} = reason
+        # Its body is not kept: it names where it points.
+        assert {:api_error, unquote(status), nil} = refute_leak(reason)
         refute_received {:followed, _headers}
 
         error = Clementine.Error.normalize(reason)
@@ -260,17 +356,34 @@ defmodule Clementine.LLM.TransportTest do
                {:request_failed, :transport_error}
     end
 
-    test "scrub/2 reaches every binary: maps, lists, tuples, and an exception's fields" do
+    test "scrub/2 reaches every value: maps, lists, tuples, and an exception's fields" do
       term = %{
         "message" => "bad #{key()} and #{key()}",
-        key() => [{:header, key()}, %Jason.DecodeError{data: "{#{key()}", position: 1}]
+        "headers" => [{:header, key()}, %Jason.DecodeError{data: "{#{key()}", position: 1}]
       }
 
       scrubbed = refute_leak(Transport.scrub(term, [key()]))
 
       assert scrubbed["message"] == "bad **redacted** and **redacted**"
-      assert %{"**redacted**" => [_tuple, %Jason.DecodeError{position: 1}]} = scrubbed
+      assert [{:header, "**redacted**"}, %Jason.DecodeError{position: 1}] = scrubbed["headers"]
       assert Transport.scrub(term, []) == term
+    end
+
+    test "scrub/2 leaves map keys, and a secret too short to be a key, alone" do
+      # A map keeps its shape, and a short "key" (a test's "e") would
+      # mangle every word, or turn overloaded_error into another type.
+      error = %{"type" => "overloaded_error", "message" => "Overloaded", key() => "x"}
+
+      assert Transport.scrub(error, ["e", "overloa"]) == error
+      assert Map.has_key?(Transport.scrub(error, [key()]), key())
+
+      assert {:api_error, 529, %{"type" => "overloaded_error"}} =
+               Transport.failure({:api_error, 529, Jason.encode!(error)}, ["e"])
+    end
+
+    test "failure/2 keeps no body for a 3xx, which names where it points" do
+      assert Transport.failure({:api_error, 302, "see https://elsewhere/?token=abc"}, []) ==
+               {:api_error, 302, nil}
     end
   end
 end

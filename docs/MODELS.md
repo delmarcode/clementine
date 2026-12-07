@@ -447,18 +447,34 @@ not `Clementine.Error`'s `message` or `raw`, the stored
   What is left must be printable ASCII with no spaces; anything else (a
   control character, a line break inside it, a non-ASCII character)
   fails the request with an error that names the platform and where the
-  value came from, never the value.
+  value came from, never the value. A literal credential is checked at
+  boot too, since every request would fail it; `{:system, ...}` and
+  `{m, f, a}` are resolved per request only.
 - A transport failure is named by its reason's atom
   (`Request failed: :econnrefused`, `raw: {:request_failed,
   :econnrefused}`), never by a transport exception's message, which can
   quote a header's value.
 - Every credential the request sent is scrubbed (`**redacted**`) from
-  the provider's answer before it becomes the error: an error body, a
-  stream's error event, a malformed chunk.
+  the provider's answer before it becomes the error: an error body
+  (a streamed one decoded first where it is JSON, so an escaped key is
+  caught), a stream's error event, and a raise on an answer of a shape
+  the client does not expect, scrubbed before its message is computed.
+  A chunk that is not JSON is named by the byte it failed at, never
+  quoted. Clementine scrubs whole values and never cuts a key itself; a
+  masked form a provider quotes (OpenAI's 401 shows a key's first and
+  last characters) is left as the provider wrote it.
 - No provider request follows a redirect: Req carries `x-api-key` and
   `api-key` to a new host. A 3xx is the request's answer, a
-  non-retryable error saying so, and a `base_url:` proxy must answer in
-  place.
+  non-retryable error saying so, with no body kept (it names where it
+  points), and a `base_url:` proxy must answer in place.
+- **A tool's errors.** A tool or a verifier that raises or exits
+  with a Req or Mint transport exception reaches the model, the trace,
+  the run, and the logs as the exception's type and
+  reason (`Tool crashed: Req.HTTPError: invalid_header_value`), never
+  its message, which can quote the tool's own credential. Clementine
+  does not know a tool's secrets: anything else a tool returns, or puts
+  in another exception's message, goes to the model as the tool wrote
+  it.
 
 **Not built.** Bedrock and Foundry are reached with bearer credentials
 only: AWS SigV4 signing, Bedrock's InvokeModel and Converse APIs (and

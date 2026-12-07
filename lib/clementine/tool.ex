@@ -187,8 +187,10 @@ defmodule Clementine.Tool do
               |> apply(:run, [args, context])
               |> Clementine.ToolResult.normalize()
             rescue
+              # A transport exception's message can quote the tool's own
+              # credential: it is named by its type and reason.
               e ->
-                {:error, "Tool crashed: #{Exception.message(e)}"}
+                {:error, "Tool crashed: #{Clementine.LLM.Transport.message(e)}"}
             end
 
           {:error, reason} ->

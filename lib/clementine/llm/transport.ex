@@ -22,6 +22,14 @@ defmodule Clementine.LLM.Transport do
   # Nothing here holds a `Req.Request`, whose `inspect` redacts only
   # `authorization`: the clients pass headers in, and get back a response
   # (which holds none) or a reason made safe here.
+  #
+  # A credential is scrubbed whole, before anything is cut: an
+  # exception is scrubbed before its message is computed (`inspect`
+  # inside a message cuts long values), and a chunk that fails to parse
+  # is named by where it failed, never quoted. A provider that quotes a
+  # masked form of a key (OpenAI's 401 shows its first and last
+  # characters) is left as it is; no part of a key Clementine cut could
+  # be.
 
   alias Clementine.LLM.Error
 
@@ -50,11 +58,18 @@ defmodule Clementine.LLM.Transport do
       ok -> ok
     end
   rescue
-    exception ->
-      {:error, failure(Error.normalize_exception(:error, exception), secrets(headers))}
+    exception -> {:error, raised(:error, exception, secrets(headers))}
   catch
-    kind, reason -> {:error, failure(Error.normalize_exception(kind, reason), secrets(headers))}
+    kind, reason -> {:error, raised(kind, reason, secrets(headers))}
   end
+
+  @doc false
+  # A raise, throw, or exit on a provider path as an `{:llm_exception,
+  # info}`: scrubbed of `secrets` before its message is computed, then
+  # made safe as any failure is.
+  @spec raised(:error | :exit | :throw, term(), [String.t()]) :: term()
+  def raised(kind, reason, secrets),
+    do: failure(Error.normalize_exception(kind, scrub(reason, secrets)), secrets)
 
   @doc false
   # The credential values a request's headers carry: `x-api-key`'s and
@@ -77,9 +92,74 @@ defmodule Clementine.LLM.Transport do
   # A failed request's reason as it may leave the client: a transport
   # exception as its reason's atom, and every one of `secrets` scrubbed
   # from the rest.
+  #
+  # A 3xx keeps no body: no request follows it, and its body names where
+  # it points, which can carry a token. A streamed error body arrives raw
+  # (`decode_body: false`), so it is decoded first where it is JSON: an
+  # escaped key (`\/` in a base64 one) is scrubbed as the key it
+  # decodes to, and the error reads the provider's message.
   @spec failure(term(), [String.t()]) :: term()
   def failure({:request_failed, reason}, _secrets), do: {:request_failed, reason_name(reason)}
+
+  def failure({:api_error, status, _body}, _secrets) when status in 300..399,
+    do: {:api_error, status, nil}
+
+  def failure({:api_error, status, body}, secrets) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, decoded} -> {:api_error, status, scrub(decoded, secrets)}
+      {:error, _not_json} -> {:api_error, status, scrub(body, secrets)}
+    end
+  end
+
   def failure(reason, secrets), do: scrub(reason, secrets)
+
+  @doc false
+  # An exception's message as Clementine may show it: a transport
+  # exception by its module and reason's atom, any other by its message.
+  @spec message(Exception.t()) :: String.t()
+  def message(exception) do
+    if transport_exception?(exception) do
+      safe = safe_exception(exception)
+      "#{inspect(safe.__struct__)}: #{safe.reason}"
+    else
+      Exception.message(exception)
+    end
+  end
+
+  @doc false
+  # `term` with every transport exception in it cut to its reason's atom
+  # (`safe_exception/1`), for a term Clementine inspects into a message
+  # or a log: an exit's reason, a tool's or a host's exception.
+  @spec safe(term()) :: term()
+  def safe(term) do
+    cond do
+      transport_exception?(term) -> safe_exception(term)
+      is_list(term) -> safe_list(term)
+      is_tuple(term) -> term |> Tuple.to_list() |> Enum.map(&safe/1) |> List.to_tuple()
+      is_map(term) -> :maps.map(fn _key, value -> safe(value) end, term)
+      true -> term
+    end
+  end
+
+  defp safe_list([head | tail]), do: [safe(head) | safe_list(tail)]
+  defp safe_list([]), do: []
+  defp safe_list(tail), do: safe(tail)
+
+  @doc false
+  # Why a provider's chunk is not JSON, by where it failed: never the
+  # chunk, which `Jason.DecodeError`'s message and `inspect` quote (and
+  # cut), and which can echo the request.
+  @spec json_failure(term()) :: String.t()
+  def json_failure({:json_decode, reason}), do: json_failure(reason)
+
+  def json_failure(%Jason.DecodeError{position: position, token: token})
+      when is_binary(token) and byte_size(token) <= 16,
+      do: "invalid JSON at byte #{position}, unexpected #{inspect(token)}"
+
+  def json_failure(%Jason.DecodeError{position: position}),
+    do: "invalid JSON at byte #{position}"
+
+  def json_failure(_reason), do: "invalid JSON"
 
   @doc false
   # Whether `term` is a transport exception, whose message can quote a
@@ -117,10 +197,16 @@ defmodule Clementine.LLM.Transport do
 
   @doc false
   # `term` with every one of `secrets` replaced in every binary it holds:
-  # in maps, lists, tuples, and structs, an exception's fields included.
+  # in map values, lists, tuples, and structs, an exception's fields
+  # included. Map keys are left alone, so a map keeps its shape. A secret
+  # under 8 bytes is no key or token, and is left alone too: replacing
+  # it would mangle the message, and could turn an error's type into
+  # another (`overloaded_error`), as `Clementine.Platform.scrub/2` does.
   @spec scrub(term(), [String.t()]) :: term()
   def scrub(term, secrets) do
-    case secrets |> Enum.reject(&(&1 in [nil, ""])) |> Enum.uniq() do
+    case secrets
+         |> Enum.filter(&(is_binary(&1) and byte_size(&1) >= 8))
+         |> Enum.uniq() do
       [] -> term
       secrets -> do_scrub(term, Enum.sort_by(secrets, &(-byte_size(&1))))
     end
@@ -134,14 +220,8 @@ defmodule Clementine.LLM.Transport do
   defp do_scrub(tuple, secrets) when is_tuple(tuple),
     do: tuple |> Tuple.to_list() |> Enum.map(&do_scrub(&1, secrets)) |> List.to_tuple()
 
-  defp do_scrub(%{__struct__: _} = struct, secrets),
-    do: :maps.map(fn _field, value -> do_scrub(value, secrets) end, struct)
-
-  defp do_scrub(map, secrets) when is_map(map) do
-    map
-    |> Map.to_list()
-    |> Map.new(fn {key, value} -> {do_scrub(key, secrets), do_scrub(value, secrets)} end)
-  end
+  defp do_scrub(map, secrets) when is_map(map),
+    do: :maps.map(fn _key, value -> do_scrub(value, secrets) end, map)
 
   defp do_scrub(other, _secrets), do: other
 

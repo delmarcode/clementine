@@ -40,6 +40,11 @@ the drain at shutdown.
   credential is trimmed at its ends and must be printable ASCII; no
   provider request follows a redirect, so a `base_url:` proxy answers
   in place.
+- No error Clementine makes carries a platform credential. A tool's
+  Req or Mint transport exception reaches the model as its type and
+  reason only; anything else a tool returns or raises goes to the
+  model, a third party, as written, so a tool keeps its own secrets out
+  of its results and messages.
 - Leave out what the model's default already says; `max_tokens`
   defaults to `min(16_000, the model's max_output)`, effort to the
   model's own.

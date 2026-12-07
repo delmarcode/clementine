@@ -67,12 +67,9 @@ defmodule Clementine.LLM.ChatCompletionsStreamParser do
     %{
       "type" => "stream_parse_error",
       "message" => message,
-      "reason" => exception_message(reason)
+      "reason" => Clementine.LLM.Transport.json_failure(reason)
     }
   end
-
-  defp exception_message(%_{} = reason), do: Exception.message(reason)
-  defp exception_message(reason), do: inspect(reason)
 
   defp split_events(data) do
     parts = String.split(data, "\n\n")

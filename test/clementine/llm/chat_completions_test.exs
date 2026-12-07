@@ -429,7 +429,8 @@ defmodule Clementine.LLM.ChatCompletionsTest do
         ChatCompletions.stream(@deepseek, "system", [UserMessage.new("Hi")], [])
         |> Enum.to_list()
 
-      assert [{:error, {:api_error, 404, ^error_body}}] = events
+      assert [{:error, {:api_error, 404, decoded}}] = events
+      assert decoded == Jason.decode!(error_body)
     end
 
     test "stream/5 carries the provider error body after exhausting retries", %{bypass: bypass} do
@@ -445,7 +446,7 @@ defmodule Clementine.LLM.ChatCompletionsTest do
         ChatCompletions.stream(@deepseek, "system", [UserMessage.new("Hi")], [])
         |> Enum.to_list()
 
-      assert {:error, {:api_error, 502, error_body}} in events
+      assert {:error, {:api_error, 502, Jason.decode!(error_body)}} in events
 
       # max_attempts is 3
       assert Agent.get(counter, & &1) == 3

@@ -22,6 +22,7 @@ defmodule Clementine.ToolRunner do
   """
 
   alias Clementine.LLM.Message.Content
+  alias Clementine.LLM.Transport
   alias Clementine.Tool
   alias Clementine.ToolResult
 
@@ -306,11 +307,11 @@ defmodule Clementine.ToolRunner do
         tool_call_id: call.id,
         iteration: Map.get(context, :_clementine_iteration, 0),
         kind: :exit,
-        reason: reason
+        reason: Transport.safe(reason)
       })
     )
 
-    {:error, "Tool crashed: #{inspect(reason)}"}
+    {:error, "Tool crashed: #{inspect(Transport.safe(reason))}"}
   end
 
   @doc """
@@ -369,28 +370,28 @@ defmodule Clementine.ToolRunner do
             :telemetry.execute(
               [:clementine, :tool, :exception],
               %{duration: System.monotonic_time() - tool_start},
-              Map.merge(telemetry_meta, %{kind: :error, reason: e})
+              Map.merge(telemetry_meta, %{kind: :error, reason: Transport.safe(e)})
             )
 
-            {:error, "Tool execution failed: #{Exception.message(e)}"}
+            {:error, "Tool execution failed: #{Transport.message(e)}"}
         catch
           :exit, reason ->
             :telemetry.execute(
               [:clementine, :tool, :exception],
               %{duration: System.monotonic_time() - tool_start},
-              Map.merge(telemetry_meta, %{kind: :exit, reason: reason})
+              Map.merge(telemetry_meta, %{kind: :exit, reason: Transport.safe(reason)})
             )
 
-            {:error, "Tool exited: #{inspect(reason)}"}
+            {:error, "Tool exited: #{inspect(Transport.safe(reason))}"}
 
           kind, reason ->
             :telemetry.execute(
               [:clementine, :tool, :exception],
               %{duration: System.monotonic_time() - tool_start},
-              Map.merge(telemetry_meta, %{kind: kind, reason: reason})
+              Map.merge(telemetry_meta, %{kind: kind, reason: Transport.safe(reason)})
             )
 
-            {:error, "Tool error (#{kind}): #{inspect(reason)}"}
+            {:error, "Tool error (#{kind}): #{inspect(Transport.safe(reason))}"}
         end
     end
   end

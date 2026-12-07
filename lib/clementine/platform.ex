@@ -441,9 +441,11 @@ defmodule Clementine.Platform do
   @doc """
   Checks `config :clementine, :platforms`: every entry builds, every app
   name speaks a wire Clementine has, every `{m, f, a}` credential names a
-  function that exists, and none of the app config keys it replaced is
-  still set. Raises `ArgumentError`. `Clementine.Application` calls it at
-  boot.
+  function that exists, every literal credential is one a request could
+  send (`resolve_credential/1`), and none of the app config keys it
+  replaced is still set. Raises `ArgumentError`. `Clementine.Application`
+  calls it at boot. A `{:system, ...}` or `{m, f, a}` credential is
+  resolved per request, never here.
   """
   @spec validate_config!() :: :ok
   def validate_config! do
@@ -451,7 +453,8 @@ defmodule Clementine.Platform do
 
     for {name, _entry} <- config!() do
       with {:ok, platform} <- fetch(name),
-           :ok <- callable(platform) do
+           :ok <- callable(platform),
+           :ok <- literals(platform) do
         :ok
       else
         {:error, message} -> raise ArgumentError, "Invalid :clementine, :platforms: #{message}"
@@ -498,6 +501,28 @@ defmodule Clementine.Platform do
             {:error,
              "#{platform.name}: [#{key}: {#{inspect(module)}, #{inspect(function)}, ...}] names " <>
                "#{inspect(module)}.#{function}/#{length(args)}, which does not exist"}
+          end
+
+        _other ->
+          nil
+      end
+    end)
+  end
+
+  # A literal credential is resolved now, as every request would: one
+  # that is blank or has non-printable characters would fail them all.
+  # Blank is allowed where the credential is optional (a keyless local
+  # server), as a request sends no header for it.
+  defp literals(%__MODULE__{} = platform) do
+    optional? = match?({:optional, _key}, credential_key(platform, :messages))
+
+    Enum.find_value(@credential_keys, :ok, fn key ->
+      case Map.fetch!(platform, key) do
+        literal when is_binary(literal) ->
+          case resolve_credential(literal) do
+            {:ok, _value} -> nil
+            {:none, _why} when optional? -> nil
+            {_none_or_error, why} -> {:error, "#{platform.name}: [#{key}: ...] #{why}"}
           end
 
         _other ->
