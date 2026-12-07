@@ -104,6 +104,7 @@ defmodule Clementine.Rollout do
   defstruct agent: nil,
             input: nil,
             messages: [],
+            continues: [],
             context: %{},
             limits: []
 
@@ -111,6 +112,7 @@ defmodule Clementine.Rollout do
           agent: Clementine.Agent.t(),
           input: String.t(),
           messages: [Clementine.LLM.Message.message()],
+          continues: [Clementine.LLM.Message.message()],
           context: map(),
           limits: keyword()
         }
@@ -126,6 +128,15 @@ defmodule Clementine.Rollout do
   - `:input` (required) - the user prompt for this rollout
   - `:messages` - starting message history (default `[]`); a run that
     resumes from a checkpoint continues from the checkpoint's messages
+  - `:continues` - the steps earlier attempts at this input kept, in the
+    order they ended (default `[]`): each one's `messages` from its
+    `Clementine.Result.Failed`, `Cancelled`, or `Interrupted`. They go
+    after the input, so the first request ends with the last of them and
+    the model goes on from there, with no prompt of its own; nothing they
+    show runs again. The result's `messages` hold only what this
+    execution adds. A run resuming from a checkpoint passes the same
+    ones: the checkpoint holds them, and the rollout reads where its own
+    steps begin.
   - `:context` - context map passed to tools (default `%{}`)
   - `:limits` - `[max_iterations: pos_integer(), max_duration: pos_integer()]`;
     unset keys fall back to the agent's defaults
@@ -185,6 +196,8 @@ defmodule Clementine.Rollout do
     # `loaded_skills` the names of those loaded, in load order, and
     # `delegates` the agent modules it may ask. `authorize_tool` answers
     # for `{:policy, term}` tools (nil: they gate like :required).
+    # `continued` counts the messages after the input that earlier
+    # attempts kept, which `prefix_len` covers.
     # `policy` is the agent's choices for its model, sent with every
     # request; `resolved` is `model` resolved once for the execution
     # (`Trace.resolve_model/2`), and `agent_key` the run's agent key: every
@@ -210,6 +223,8 @@ defmodule Clementine.Rollout do
       :input_message,
       :prefix_len,
       :started_at,
+      drain_grace: 0,
+      continued: 0,
       messages: [],
       iteration: 0,
       usage: %Clementine.Usage{},
@@ -233,8 +248,9 @@ defmodule Clementine.Rollout do
   @type execute_result ::
           {:ok, Clementine.Result.Completed.t()}
           | {:suspend, Clementine.Suspension.Request.t()}
-          | {:cancelled, reason :: term()}
-          | :drained
+          | {:cancelled, Clementine.Result.Cancelled.t()}
+          | {:drained,
+             Clementine.Suspension.Request.t() | Clementine.Result.Interrupted.t() | :resume}
           | {:error, Clementine.Result.Failed.t()}
           | :lost_lease
 
@@ -292,6 +308,10 @@ defmodule Clementine.Rollout do
   - `:deadline` - the execution deadline minted at claim, checked at
     iteration boundaries and applied as a cap on the provider stream's
     receive timeout and on per-tool timeouts.
+  - `:drain_grace` - how long, in milliseconds, a drain that lands in a
+    tool batch lets the calls not declared `retry: :safe` run before it
+    kills them (`Clementine.ToolRunner.run_batch/4`). Default `0`: it
+    kills them at once.
 
   ## Signals
 
@@ -299,11 +319,13 @@ defmodule Clementine.Rollout do
   await — additionally match runner-directed messages and unwind, aborting
   in-flight work: `{:clementine, :lease_lost, lease}` → `:lost_lease`,
   `{:clementine, :drain}` → `:drained`, `{:clementine, :cancel, reason}` →
-  `{:cancelled, reason}`. Infrastructure signals (lease loss, drain) abort
-  a tool batch outright; a cancel push applies the cooperative kill policy
-  instead — `retry: :safe` tools are killed immediately, unsafe tools run
-  out their own timeout (killing an effectful tool mid-flight creates
-  unknowable external state), and the loop stops before the next gather.
+  `{:cancelled, reason}`. A lost lease aborts a tool batch outright; a
+  cancel push applies the cooperative kill policy instead — `retry: :safe`
+  tools are killed immediately, unsafe tools run out their own timeout
+  (killing an effectful tool mid-flight creates unknowable external
+  state), and the loop stops before the next gather. A drain applies the
+  same policy within `:drain_grace`, then kills what still runs; a batch
+  that settled whole is kept, and the run continues from it.
 
   ## Cancellation Latency
 
@@ -345,6 +367,7 @@ defmodule Clementine.Rollout do
       mark_effects: Keyword.get(opts, :mark_effects, fn -> :ok end),
       authorize_tool: Keyword.get(opts, :authorize_tool),
       deadline: Keyword.get(opts, :deadline),
+      drain_grace: Keyword.get(opts, :drain_grace, 0),
       input_message: input_message,
       prefix_len: length(rollout.messages) + 1,
       started_at: System.monotonic_time()
@@ -479,12 +502,14 @@ defmodule Clementine.Rollout do
     end
   end
 
-  # Fresh start: history, then the materialized input message. A skill an
-  # earlier turn of the thread loaded stays loaded: its tools are in the
-  # history the model reads (`SystemMessage`), so they stay callable.
+  # Fresh start: history, the materialized input message, then the steps
+  # earlier attempts kept, which this execution's own steps follow. A
+  # skill an earlier turn of the thread, or an earlier attempt, loaded
+  # stays loaded: its tools are in the history the model reads
+  # (`SystemMessage`), so they stay callable.
   defp restore(%Execution{} = exec, nil, rollout) do
     exec =
-      for %SystemMessage{skill: name} <- rollout.messages,
+      for %SystemMessage{skill: name} <- rollout.messages ++ rollout.continues,
           is_binary(name),
           name not in exec.loaded_skills,
           %Skill{} = skill <- [Enum.find(exec.skills, &(&1.name == name))],
@@ -492,11 +517,19 @@ defmodule Clementine.Rollout do
         exec -> put_skill(exec, skill)
       end
 
-    {:ok, %{exec | messages: rollout.messages ++ [exec.input_message]}}
+    {:ok,
+     %{
+       exec
+       | messages: rollout.messages ++ [exec.input_message] ++ rollout.continues,
+         prefix_len: exec.prefix_len + length(rollout.continues),
+         continued: length(rollout.continues)
+     }}
   end
 
   # Resume is snapshot restoration: the checkpoint's messages already
-  # contain history and input, so nothing is re-appended. A pending
+  # contain history and input, and the steps earlier attempts kept, which
+  # it counts, so nothing is re-appended and `:continues` is not read. A
+  # pending
   # operation is the act the suspension interrupted; the payload resolves
   # it before the loop may gather again.
   defp restore(%Execution{} = exec, {checkpoint, payload}, _rollout) do
@@ -505,7 +538,9 @@ defmodule Clementine.Rollout do
       exec = %{
         exec
         | messages: checkpoint.messages,
-          prefix_len: resumed_prefix_len(checkpoint.messages, exec.prefix_len),
+          prefix_len:
+            resumed_prefix_len(checkpoint.messages, exec.prefix_len) + checkpoint.continued,
+          continued: checkpoint.continued,
           iteration: checkpoint.iteration,
           usage: checkpoint.usage
       }
@@ -538,9 +573,11 @@ defmodule Clementine.Rollout do
 
   # Where a checkpoint's generated messages begin: after its last user
   # message, which is the input, since the loop appends only assistant
-  # turns and tool results. Read from the checkpoint, a resumed run's
-  # `Result.Completed.messages` stays exact whether or not the caller
-  # passes the starting history again, and whatever it holds by now.
+  # turns and tool results, and after the earlier attempts' steps that
+  # follow it (the checkpoint's `continued`). Read from the checkpoint, a
+  # resumed run's `Result.Completed.messages` stays exact whether or not
+  # the caller passes the starting history again, and whatever it holds
+  # by now.
   defp resumed_prefix_len(messages, fallback) do
     case messages |> Enum.reverse() |> Enum.find_index(&match?(%UserMessage{}, &1)) do
       nil -> fallback
@@ -630,7 +667,7 @@ defmodule Clementine.Rollout do
       end
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      unwound -> stop_at_resume(exec, unwound, fn -> resumed_cut(exec, pending, payload) end)
     end
   end
 
@@ -646,19 +683,20 @@ defmodule Clementine.Rollout do
          :continue <- check_cancel(exec),
          {:ok, batch} <- delegation_batch(exec, pending),
          {:ok, outcomes} <- delegated(pending, payload) do
-      completed =
-        batch
-        |> Enum.filter(&Map.has_key?(pending.children, &1.id))
-        |> Enum.reduce(pending.completed_results, fn call, completed ->
-          child = Map.fetch!(pending.children, call.id)
-          Map.put(completed, call.id, settle_child(exec, call, child, outcomes, completed))
-        end)
-
-      settle_batch(exec, batch, completed)
+      settle_batch(exec, batch, settle_children(exec, batch, pending, outcomes))
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      unwound -> stop_at_resume(exec, unwound, fn -> resumed_cut(exec, pending, payload) end)
     end
+  end
+
+  defp settle_children(%Execution{} = exec, batch, %Pending.Delegation{} = pending, outcomes) do
+    batch
+    |> Enum.filter(&Map.has_key?(pending.children, &1.id))
+    |> Enum.reduce(pending.completed_results, fn call, completed ->
+      child = Map.fetch!(pending.children, call.id)
+      Map.put(completed, call.id, settle_child(exec, call, child, outcomes, completed))
+    end)
   end
 
   # A child that ran settles from its outcome, and the trace records the
@@ -704,17 +742,39 @@ defmodule Clementine.Rollout do
           verdicts = if verdict, do: %{pending_use.id => verdict}, else: %{}
 
           case execute_now(exec, [pending_use], pending.completed_results, payload, verdicts) do
-            {:ok, %Execution{} = exec, completed} -> settle_batch(exec, batch, completed)
-            {:error, %Clementine.Error{} = error} -> fail(exec, error)
-            unwound -> conclude(exec, unwound)
+            {:ok, %Execution{} = exec, completed} ->
+              settle_batch(exec, batch, completed)
+
+            {:error, %Clementine.Error{} = error} ->
+              fail(exec, error)
+
+            {:stopped, unwound, completed, killed} ->
+              stop(exec, unwound, {batch, completed, killed})
+
+            unwound ->
+              stop(exec, unwound, {batch, pending.completed_results, []})
           end
       end
     else
-      {:unwind, unwound} -> conclude(exec, unwound)
-      {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      {:unwind, unwound} ->
+        stop_at_resume(exec, unwound, fn -> {batch, pending.completed_results, []} end)
+
+      {:error, %Clementine.Error{} = error} ->
+        fail(exec, error)
+
+      unwound ->
+        stop_at_resume(exec, unwound, fn -> {batch, pending.completed_results, []} end)
     end
   end
+
+  # A drain before anything of a resume ran is no stop of the run: the
+  # park's suspension and its resume stay as they are, and the next claim
+  # resumes the same way (an approval stays approved). A cancel stops it,
+  # keeping what settled.
+  defp stop_at_resume(%Execution{} = exec, :drained, _cut),
+    do: conclude(exec, {:drained, :resume})
+
+  defp stop_at_resume(%Execution{} = exec, unwound, cut), do: stop(exec, unwound, cut.())
 
   # The checkpoint's last message must be the assistant turn whose calls
   # the delegation waits on, as for an approval: the batch is read back
@@ -871,7 +931,7 @@ defmodule Clementine.Rollout do
       gather(%{exec | iteration: exec.iteration + 1})
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      unwound -> stop(exec, unwound)
     end
   end
 
@@ -938,7 +998,7 @@ defmodule Clementine.Rollout do
       {:signal, signal, partial, call} ->
         exec = record_usage(exec, partial)
         record_model_call(exec, call, nil, partial.content)
-        conclude(exec, unwind(signal))
+        stop(exec, unwind(signal), :call)
 
       {:stopped, error, response, call} ->
         exec = record_usage(exec, response)
@@ -1237,14 +1297,15 @@ defmodule Clementine.Rollout do
         # A final turn that wrote no text completes "empty" when the run
         # called tools (an agent whose answer is its tool calls is done;
         # a chat shows that the assistant did not reply), and fails
-        # :empty when it did nothing at all.
+        # :empty when it did nothing at all. A continued attempt's calls
+        # count: they are the turn's, though not this execution's result.
         case final_output(exec, turn, response) do
           {:ok, output} ->
             cond do
               not (is_binary(output) and String.trim(output) == "") ->
                 complete(exec, messages, output, response.stop_reason)
 
-              Enum.any?(messages, &called_tools?/1) ->
+              Enum.any?(turn_steps(exec), &called_tools?/1) ->
                 complete(exec, messages, "", "empty")
 
               true ->
@@ -1273,6 +1334,12 @@ defmodule Clementine.Rollout do
 
   defp called_tools?(%AssistantMessage{} = message), do: AssistantMessage.has_tool_use?(message)
   defp called_tools?(_message), do: false
+
+  # Everything after the input: the steps earlier attempts kept, then
+  # this execution's. Only history and the input are user messages.
+  defp turn_steps(%Execution{messages: messages}) do
+    messages |> Enum.reverse() |> Enum.take_while(&(not match?(%UserMessage{}, &1)))
+  end
 
   # The paused turn keeps its binding: the continuation answered a request
   # that ended with the turn itself, and the joined turn replays after
@@ -1317,7 +1384,7 @@ defmodule Clementine.Rollout do
   defp act_on_tools(%Execution{} = exec, tool_uses) do
     case check_signals() do
       :continue -> settle_batch(exec, repair_tool_uses(exec, tool_uses, true), %{})
-      unwound -> conclude(exec, unwound)
+      unwound -> stop(exec, unwound, :call)
     end
   end
 
@@ -1390,7 +1457,7 @@ defmodule Clementine.Rollout do
       settle_world(exec, tool_uses, repair_after_loads(exec, engine, world), completed, held)
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      unwound -> stop(exec, unwound, {tool_uses, completed, []})
     end
   end
 
@@ -1420,7 +1487,7 @@ defmodule Clementine.Rollout do
               conclude(exec, {:suspend, suspension_request(exec, hd(gated), completed, verdicts)})
 
             held != %{} ->
-              park_for_children(exec, held, completed)
+              park_for_children(exec, tool_uses, held, completed)
 
             true ->
               finish_batch(exec, tool_uses, completed)
@@ -1429,12 +1496,15 @@ defmodule Clementine.Rollout do
         {:error, %Clementine.Error{} = error} ->
           fail(exec, error)
 
+        {:stopped, unwound, completed, killed} ->
+          stop(exec, unwound, {tool_uses, completed, killed})
+
         unwound ->
-          conclude(exec, unwound)
+          stop(exec, unwound, {tool_uses, completed, []})
       end
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> conclude(exec, unwound)
+      unwound -> stop(exec, unwound, {tool_uses, completed, []})
     end
   end
 
@@ -1747,14 +1817,15 @@ defmodule Clementine.Rollout do
 
           {:ok, exec, settled}
 
-        # The model never sees these, but they ran: the trace keeps them.
+        # Every call is on the trace; the ones that answered settle into
+        # the batch, which the stop keeps or drops (stop/3).
         {:cancelled, reason, settled} ->
           record_abandoned(exec, uses, settled, gates)
-          {:cancelled, reason}
+          stopped({:cancelled, reason}, settled, completed)
 
         {:drained, settled} ->
           record_abandoned(exec, uses, settled, gates)
-          :drained
+          stopped(:drained, settled, completed)
 
         :lost_lease ->
           :lost_lease
@@ -1916,6 +1987,7 @@ defmodule Clementine.Rollout do
       messages: exec.messages,
       iteration: exec.iteration,
       skills: exec.loaded_skills,
+      continued: exec.continued,
       usage: exec.usage
     }
   end
@@ -1923,12 +1995,12 @@ defmodule Clementine.Rollout do
   # The children start in the write that parks the run, so a drain, a
   # cancel pushed meanwhile, or a cancel flag already set is honored
   # first: nothing starts for a run that is going away.
-  defp park_for_children(%Execution{} = exec, held, completed) do
+  defp park_for_children(%Execution{} = exec, tool_uses, held, completed) do
     with :continue <- check_signals(),
          :continue <- check_cancel(exec) do
       conclude(exec, {:suspend, delegation_request(exec, held, completed)})
     else
-      unwound -> conclude(exec, unwound)
+      unwound -> stop(exec, unwound, {tool_uses, completed, []})
     end
   end
 
@@ -1942,6 +2014,7 @@ defmodule Clementine.Rollout do
       messages: exec.messages,
       iteration: exec.iteration,
       skills: exec.loaded_skills,
+      continued: exec.continued,
       usage: exec.usage
     }
   end
@@ -1998,12 +2071,14 @@ defmodule Clementine.Rollout do
   defp cache_key_opts(nil), do: []
   defp cache_key_opts(key), do: [cache_key: key]
 
-  defp batch_opts(%Execution{deadline: nil} = exec), do: [metadata: identity(exec)]
+  defp batch_opts(%Execution{deadline: nil} = exec),
+    do: [metadata: identity(exec), drain_grace: exec.drain_grace]
 
   defp batch_opts(%Execution{deadline: deadline} = exec) do
     [
       timeout: min(ToolRunner.default_timeout(), remaining_ms(deadline)),
-      metadata: identity(exec)
+      metadata: identity(exec),
+      drain_grace: exec.drain_grace
     ]
   end
 
@@ -2060,9 +2135,251 @@ defmodule Clementine.Rollout do
   # message the next prompt needs an assistant turn between them. No
   # provider is sent it empty (Clementine.LLM.Anthropic.Binding).
   defp kept_steps(generated) do
-    case generated |> Enum.reverse() |> Enum.drop_while(&match?(%AssistantMessage{}, &1)) do
+    case settled_prefix(generated) do
       [] -> []
-      kept -> Enum.reverse([AssistantMessage.new([]) | kept])
+      kept -> kept ++ [AssistantMessage.new([])]
+    end
+  end
+
+  # Everything through the last settled step of an execution's own
+  # steps: the trailing assistant turns nothing answered dropped. Never
+  # over the prefix, whose earlier attempts' steps end with the empty
+  # turn that closes them.
+  defp settled_prefix(messages) do
+    messages
+    |> Enum.reverse()
+    |> Enum.drop_while(&match?(%AssistantMessage{}, &1))
+    |> Enum.reverse()
+  end
+
+  # A cancel or a drain ends the run where it lands, keeping the steps it
+  # settled (a lost lease writes nothing). `cut` is the batch the signal
+  # cut, when it landed inside one: nil at a boundary, `:call` when it
+  # landed in a model call or after one but before any of its calls ran
+  # (the call's turn is not kept), else `{tool_uses, completed, killed}`,
+  # or `:unknown` when calls ran that the stop cannot settle (a resumed
+  # delegation's children).
+  #
+  # A cancel keeps what settled. A drain whose kept steps show every call
+  # that may have acted is not an end: the run continues from them, a
+  # checkpoint the runner requeues it with. One that cannot (it killed a
+  # call that may have acted) ends Interrupted with the steps before it.
+  defp stop(exec, unwound, cut \\ nil)
+
+  defp stop(%Execution{} = exec, :lost_lease, _cut), do: conclude(exec, :lost_lease)
+
+  defp stop(%Execution{} = exec, unwound, cut) do
+    {messages, whole?} = settle_cut(exec, cut)
+    kept = kept_steps(Enum.drop(messages, exec.prefix_len))
+
+    case unwound do
+      {:cancelled, reason} ->
+        conclude(
+          exec,
+          {:cancelled,
+           %Clementine.Result.Cancelled{
+             reason: reason,
+             input_message: exec.input_message,
+             messages: kept,
+             usage: exec.usage
+           }}
+        )
+
+      :drained when whole? ->
+        {prefix, generated} = Enum.split(messages, exec.prefix_len)
+        conclude(exec, {:drained, checkpoint(exec, prefix ++ settled_prefix(generated), cut)})
+
+      :drained ->
+        conclude(
+          exec,
+          {:drained,
+           %Clementine.Result.Interrupted{
+             reason: Clementine.InterruptReason.new(:drain),
+             input_message: exec.input_message,
+             messages: kept,
+             usage: exec.usage
+           }}
+        )
+    end
+  end
+
+  @stopped "Stopped before it answered."
+  @not_run "Not run: the run stopped before this call started."
+
+  # The messages a stop keeps, and whether they show every call the run
+  # made that may have acted. A cut batch is kept, closed by its results,
+  # when some call in it settled and none that may have acted was killed
+  # (a cancel lets those run out, so its batch always qualifies): a
+  # `retry: :safe` call it killed, and a call that never started (gated,
+  # held for a delegation, not yet reached), read as error results saying
+  # so, since neither acted. Otherwise the batch's turn is dropped; a
+  # killed call that may have acted leaves the stop not whole.
+  defp settle_cut(%Execution{messages: messages}, cut) when cut in [nil, :call],
+    do: {messages, true}
+
+  defp settle_cut(%Execution{messages: messages}, :unknown), do: {messages, false}
+
+  defp settle_cut(%Execution{} = exec, {tool_uses, completed, killed}) do
+    results =
+      Enum.map(tool_uses, fn use ->
+        cond do
+          Map.has_key?(completed, use.id) -> Map.fetch!(completed, use.id)
+          use.id in killed and batch_effectful?(exec.tools, [use]) -> :unknown
+          use.id in killed -> %ToolResult{content: @stopped, is_error: true}
+          true -> %ToolResult{content: @not_run, is_error: true}
+        end
+      end)
+
+    cond do
+      :unknown in results ->
+        {exec.messages, false}
+
+      not Enum.any?(tool_uses, &Map.has_key?(completed, &1.id)) ->
+        {exec.messages, true}
+
+      true ->
+        content =
+          Enum.zip_with(tool_uses, results, fn use, result ->
+            Content.tool_result(use.id, result.content, result.is_error)
+          end)
+
+        {exec.messages ++ [%ToolResultMessage{content: content}] ++ skill_tools_added(exec), true}
+    end
+  end
+
+  # A signal at a resume's checks lands before anything of it runs: an
+  # approval's batch holds the calls settled before the park, and its
+  # gated call never ran. A delegation's children ran and ended, and the
+  # payload holds how, so they settle into its batch as the resume would
+  # have settled them; a checkpoint or payload the resume could not read
+  # leaves the batch unknown.
+  defp resumed_cut(%Execution{} = exec, %Pending.ToolApproval{} = pending, _payload) do
+    case pending_batch(exec, pending) do
+      {:ok, _pending_use, batch} -> {batch, pending.completed_results, []}
+      {:error, _incompatible} -> :unknown
+    end
+  end
+
+  defp resumed_cut(%Execution{} = exec, %Pending.Delegation{} = pending, payload) do
+    with {:ok, batch} <- delegation_batch(exec, pending),
+         {:ok, outcomes} <- delegated(pending, payload) do
+      {batch, settle_children(exec, batch, pending, outcomes), []}
+    else
+      {:error, _unreadable} -> :unknown
+    end
+  end
+
+  # The tool runner's account of a batch a signal cut, as the stop takes
+  # it: the calls that answered settled into `completed`, and the ids of
+  # those killed before they did.
+  defp stopped(unwound, settled, completed) do
+    {completed, killed} =
+      Enum.reduce(settled, {completed, []}, fn
+        {id, :killed, _ms}, {completed, killed} -> {completed, [id | killed]}
+        {id, result, _ms}, {completed, killed} -> {settle_result({id, result}, completed), killed}
+      end)
+
+    {:stopped, unwound, completed, killed}
+  end
+
+  # Where a drained run continues: everything it settled, in a checkpoint
+  # with no pending operation, as a park stores one. The resume restores
+  # it and goes on at the boundary, so the model answers after the last
+  # tool result as if the run had never stopped. A model call the drain
+  # cut, or whose turn it dropped, is made again, so it does not count:
+  # a drain on the last allowed iteration still answers.
+  defp checkpoint(%Execution{} = exec, messages, cut) do
+    %Suspension.Request{
+      reason: {:until, DateTime.utc_now()},
+      pending: nil,
+      messages: messages,
+      iteration: if(cut == :call, do: exec.iteration - 1, else: exec.iteration),
+      skills: exec.loaded_skills,
+      continued: exec.continued,
+      usage: exec.usage
+    }
+  end
+
+  @doc false
+  # What a run kept, read from the checkpoint it was parked or requeued
+  # with, as a stop at that point would have kept it: `{input_message,
+  # messages}`. For the ends no execution writes: a control-plane cancel
+  # of a queued or parked run, and the wait ceiling's interrupt
+  # (`Clementine.Lifecycle.Protocol`). Only the run's own steps: those
+  # after the input and after the ones earlier attempts kept (the
+  # checkpoint's `continued`), which their own results carried.
+  #
+  # A parked batch closes as a stop at the resume's checks closes it
+  # (resumed_cut/3): the calls that settled before the park, a
+  # delegation's children from the resume's payload, and "Not run" for a
+  # call that never started. A batch with a call whose outcome is unknown
+  # (a child still running) is dropped, as a stop drops it. A skill the
+  # parked batch loaded is not announced, since its tool definitions are
+  # the agent's, which this reads without: a later turn offers its tools
+  # again once the model loads it again. An unreadable checkpoint keeps
+  # nothing.
+  @spec kept(Clementine.Checkpoint.t() | term(), term()) ::
+          {UserMessage.t() | nil, [Clementine.LLM.Message.message()]}
+  def kept(%Clementine.Checkpoint{messages: messages} = checkpoint, payload) do
+    from = resumed_prefix_len(messages, length(messages))
+    own = Enum.drop(messages, from + checkpoint.continued)
+
+    input =
+      case from > 0 and Enum.at(messages, from - 1) do
+        %UserMessage{} = input -> input
+        _none -> nil
+      end
+
+    {input, kept_steps(close_parked(own, checkpoint.pending, payload))}
+  end
+
+  def kept(_unreadable, _payload), do: {nil, []}
+
+  # A drain's checkpoint holds only what settled; a park's ends with the
+  # turn whose batch it waits on.
+  defp close_parked(own, nil, _payload), do: own
+
+  defp close_parked(own, %Pending.ToolApproval{completed_results: settled}, _payload),
+    do: close_batch(own, settled, fn _use -> :not_run end)
+
+  defp close_parked(own, %Pending.Delegation{} = pending, payload) do
+    settled =
+      case delegated(pending, payload) do
+        {:ok, outcomes} ->
+          Enum.reduce(outcomes, pending.completed_results, fn {id, outcome}, settled ->
+            Map.put(settled, id, %ToolResult{
+              content: outcome["content"],
+              is_error: outcome["is_error"]
+            })
+          end)
+
+        {:error, _no_outcomes} ->
+          pending.completed_results
+      end
+
+    close_batch(own, settled, fn use ->
+      if Map.has_key?(pending.children, use.id), do: :unknown, else: :not_run
+    end)
+  end
+
+  defp close_batch(own, settled, unsettled) do
+    with %AssistantMessage{} = turn <- List.last(own),
+         [_ | _] = uses <- AssistantMessage.get_tool_uses(turn),
+         results = Enum.map(uses, &(Map.get(settled, &1.id) || unsettled.(&1))),
+         false <- :unknown in results,
+         true <- Enum.any?(uses, &Map.has_key?(settled, &1.id)) do
+      content =
+        Enum.zip_with(uses, results, fn
+          use, :not_run ->
+            Content.tool_result(use.id, @not_run, true)
+
+          use, %ToolResult{} = result ->
+            Content.tool_result(use.id, result.content, result.is_error)
+        end)
+
+      own ++ [%ToolResultMessage{content: content}]
+    else
+      _unclosed -> own
     end
   end
 
@@ -2103,8 +2420,8 @@ defmodule Clementine.Rollout do
 
   defp stop_status({:ok, %Clementine.Result.Completed{}}), do: :success
   defp stop_status({:suspend, _request}), do: :suspended
-  defp stop_status({:cancelled, _reason}), do: :cancelled
-  defp stop_status(:drained), do: :drained
+  defp stop_status({:cancelled, _result}), do: :cancelled
+  defp stop_status({:drained, _checkpoint_or_result}), do: :drained
   defp stop_status(:lost_lease), do: :lost_lease
 
   # A genuine raise concludes no exit value, so `conclude/2` never sees it:

@@ -174,8 +174,43 @@ defmodule Clementine.Loop.Local do
 
       %Facts{} = child ->
         {:ok, %Rollout{} = rollout} = build_child(child, tag, child_args, store)
+        rollout = continue_from(rollout, child_args, store, child_ref)
         run_child(store, Run.new(ref: child_ref, rollout: rollout))
     end
+  end
+
+  # A child its loop started to continue its tag's earlier children
+  # (`"continue": true`, a thread's retry) goes on from the steps they
+  # kept, oldest first, as on the runtime (Clementine.Runs.Worker).
+  defp continue_from(%Rollout{} = rollout, %{"continue" => true}, store, child_ref) do
+    case kept_before(store, child_ref) do
+      [] -> rollout
+      kept -> %{rollout | continues: kept}
+    end
+  end
+
+  defp continue_from(%Rollout{} = rollout, _child_args, _store, _child_ref), do: rollout
+
+  # Back through the siblings that continued, to the one that started
+  # fresh: work the tag ran before that is not this retry's.
+  defp kept_before(store, child_ref) do
+    Agent.get(store, fn state ->
+      %{loop_ref: loop_ref, tag_key: tag_key} = Map.fetch!(state.children_meta, child_ref)
+
+      siblings =
+        for {ref, %{loop_ref: ^loop_ref, tag_key: ^tag_key} = meta} <-
+              Enum.sort(state.children_meta, :desc),
+            ref < child_ref,
+            do: {ref, meta}
+
+      {continued, rest} = Enum.split_while(siblings, fn {_ref, meta} -> meta.continue end)
+
+      for {ref, _meta} <- Enum.reverse(continued ++ Enum.take(rest, 1)),
+          %kind{messages: messages} <- [Map.get(state.results, ref)],
+          kind in [Result.Failed, Result.Cancelled, Result.Interrupted],
+          message <- messages,
+          do: message
+    end)
   end
 
   defp run_child(store, %Run{} = run) do
@@ -628,7 +663,8 @@ defmodule Clementine.Loop.Local do
         |> put_in([:children_meta, ref], %{
           loop_ref: loop_ref,
           tag: spec.tag,
-          tag_key: spec.tag_key
+          tag_key: spec.tag_key,
+          continue: Map.get(spec.child_args, "continue") == true
         })
         |> push_job({:child, ref, spec.tag, spec.child_args})
 

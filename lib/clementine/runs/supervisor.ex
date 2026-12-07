@@ -33,7 +33,7 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
       # step send/3 runs inline, which would step from outside it too:
       # tests drive perform_job(Clementine.Runs.StepWorker, ...).
       live? = oban.testing == :disabled
-      :ok = Config.put(%{config | inline_steps: live?})
+      :ok = Config.put(%{config | inline_steps: live?, drain_grace: drain_grace(oban)})
       reaper = if live?, do: [Reaper], else: []
 
       Supervisor.init(
@@ -45,6 +45,16 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
         strategy: :one_for_one
       )
     end
+
+    # How long a drain lets a run's tool calls that may act run out: the
+    # window Oban gives executing jobs at shutdown, which opens as this
+    # supervisor (after Oban in the host's tree) finishes stopping, less
+    # what the run's end takes to write. A call that finishes in it is a
+    # settled effect the run continues from; one killed is an unknown.
+    @end_write_ms :timer.seconds(3)
+
+    defp drain_grace(%Oban.Config{shutdown_grace_period: grace}),
+      do: max(grace - @end_write_ms, 0)
 
     # A run and its job commit in one transaction (start, resume, requeue),
     # and only one repo can hold it: Oban inserts through its own repo.

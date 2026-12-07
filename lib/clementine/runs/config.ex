@@ -25,7 +25,17 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     @key {__MODULE__, :config}
 
-    defstruct [:repo, :oban, :queue, :agents, :host, :lifecycle, offer: [], inline_steps: false]
+    defstruct [
+      :repo,
+      :oban,
+      :queue,
+      :agents,
+      :host,
+      :lifecycle,
+      offer: [],
+      inline_steps: false,
+      drain_grace: 0
+    ]
 
     @type t :: %__MODULE__{
             repo: module(),
@@ -35,7 +45,8 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
             host: module() | nil,
             lifecycle: map(),
             offer: [{String.t(), keyword()}],
-            inline_steps: boolean()
+            inline_steps: boolean(),
+            drain_grace: non_neg_integer()
           }
 
     @doc false

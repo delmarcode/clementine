@@ -46,9 +46,11 @@ defmodule Clementine.Suspension do
   defmodule Request do
     @moduledoc """
     The suspension body as the rollout produces it: reason, pending
-    operation, and loop state (the skills it had loaded among it) —
-    everything except the cursor and the token, which require the lease
-    the rollout never sees.
+    operation, and loop state (the skills it had loaded among it, and
+    how many messages after the input earlier attempts kept, its
+    `Clementine.Checkpoint`'s `continued`) — everything except the
+    cursor and the token, which require the lease the rollout never
+    sees.
     """
 
     @enforce_keys [:reason, :pending]
@@ -57,6 +59,7 @@ defmodule Clementine.Suspension do
               messages: [],
               iteration: 0,
               skills: [],
+              continued: 0,
               usage: %Clementine.Usage{}
 
     @type t :: %__MODULE__{
@@ -65,6 +68,7 @@ defmodule Clementine.Suspension do
             messages: [Clementine.LLM.Message.message()],
             iteration: non_neg_integer(),
             skills: [String.t()],
+            continued: non_neg_integer(),
             usage: Clementine.Usage.t()
           }
   end

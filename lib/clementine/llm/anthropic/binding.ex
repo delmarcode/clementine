@@ -58,31 +58,36 @@ defmodule Clementine.LLM.Anthropic.Binding do
   A turn with no binding is sent without its thinking: Clementine
   cannot tell what it was produced after (a turn stored before bindings,
   or from a model that does not bind). A turn left empty goes out
-  entirely, unless it follows a system message, which the API takes only
-  before an assistant turn or at the end: then it goes as the text
-  `(no reply)`, which is what the turn showed.
+  entirely, unless it follows a system message and a user message
+  follows it: the API takes a system message only before an assistant
+  turn or at the end, so the turn goes as the text `(no reply)`, which
+  is what it showed. At the end of a request (a retry continuing from
+  an attempt's kept steps) or before an assistant turn it goes out, so
+  the continuation's request and every replay of it send the same.
   """
   def encode(messages, digest, encode) do
     {encoded, {digest, _previous, dropped}} =
       messages
+      |> Enum.zip(Enum.drop(messages, 1) ++ [nil])
       |> Enum.with_index()
       |> Enum.flat_map_reduce({digest, nil, []}, &encode_one(&1, &2, encode))
 
     {encoded, stamp(digest), dropped_report(Enum.reverse(dropped))}
   end
 
-  defp encode_one({message, index}, {digest, previous, dropped}, encode) do
+  defp encode_one({{message, next}, index}, {digest, previous, dropped}, encode) do
     {message, dropped} = replayable(message, stamp(digest), index, dropped)
-    wire = stand_in(encode.(message), message, previous)
+    wire = stand_in(encode.(message), message, previous, next)
     {wire, {Enum.reduce(wire, digest, &chain/2), last_role(wire, previous), dropped}}
   end
 
   @stand_in "(no reply)"
 
-  defp stand_in([], %AssistantMessage{}, "system"),
-    do: [%{"role" => "assistant", "content" => [%{"type" => "text", "text" => @stand_in}]}]
+  defp stand_in([], %AssistantMessage{}, "system", next)
+       when not is_nil(next) and not is_struct(next, AssistantMessage),
+       do: [%{"role" => "assistant", "content" => [%{"type" => "text", "text" => @stand_in}]}]
 
-  defp stand_in(wire, _message, _previous), do: wire
+  defp stand_in(wire, _message, _previous, _next), do: wire
 
   defp last_role([], previous), do: previous
   defp last_role(wire, _previous), do: List.last(wire)["role"]

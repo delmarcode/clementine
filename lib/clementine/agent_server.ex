@@ -8,7 +8,7 @@ defmodule Clementine.AgentServer do
 
   Each turn builds a rollout with `messages: history`; a `Completed` result
   folds back as `history ++ [input_message] ++ messages`, and so does a
-  `Failed` one that completed steps before it failed. Results follow
+  `Failed`, `Cancelled`, or `Interrupted` one that settled steps first. Results follow
   `Clementine.run/3`'s contract — `{:ok, %Clementine.Result.Completed{}}`
   or `{:error, result}` with the other terminal `Clementine.Result`
   variants, every one carrying usage.
@@ -496,14 +496,18 @@ defmodule Clementine.AgentServer do
 
       # The history fold: history ++ [input_message] ++ generated messages —
       # stated this way so the fold cannot silently drop user input. A
-      # failed turn folds the steps it completed, so the next turn knows
-      # what its tools did; one that completed none folds nothing.
+      # failed, cancelled, or interrupted turn folds the steps it settled,
+      # so the next turn knows what its tools did; one that settled none
+      # folds nothing.
       defp apply_history(state, %Clementine.Result.Completed{} = result) do
         %{state | history: state.history ++ [result.input_message | result.messages]}
       end
 
-      defp apply_history(state, %Clementine.Result.Failed{messages: [_ | _]} = result) do
-        %{state | history: state.history ++ [result.input_message | result.messages]}
+      defp apply_history(state, %{messages: [_ | _], input_message: %{} = input} = result)
+           when is_struct(result, Clementine.Result.Failed) or
+                  is_struct(result, Clementine.Result.Cancelled) or
+                  is_struct(result, Clementine.Result.Interrupted) do
+        %{state | history: state.history ++ [input | result.messages]}
       end
 
       defp apply_history(state, _result), do: state

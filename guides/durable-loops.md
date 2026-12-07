@@ -74,12 +74,16 @@ the one that ships with the runtime: one loop per conversation, one
 turn of the agent its args name per message, in order, with its
 policies as creation args: `"busy"` (`"queue"`, the default, or
 `"interrupt"`: a message during a turn cancels the turn and takes its
-place once the cancel completes), `"on_failure"` (`"surface"`, the
-default, or `"retry"` after `"retry_after_ms"`), and
-`"retry_interrupted"` (one immediate retry of a turn whose node died).
-A retry runs only a turn whose run had no effects, and a failed one
-only on an error a retry gets past, so it never repeats a sent email
-or a refusal. Start it, feed it, and read its turns back:
+place once the cancel completes), `"on_failure"` (`"retry"`, the
+default, after `"retry_after_ms"`, or `"surface"`), and
+`"retry_interrupted"` (one immediate retry of a turn whose node died
+before it had effects). A retry continues the turn from the steps the
+failed run kept, so it never repeats a sent email, and runs only on an
+error a retry gets past, never a refusal. A controller of your own
+retries the same way: `{:run, tag, child}` with `"continue": true` in
+`child` goes on from the steps the earlier children under `tag` kept;
+without it, a re-armed tag starts fresh. Start it, feed it, and read
+its turns back:
 
 <!-- guide-sample: parse-only -->
 ```elixir

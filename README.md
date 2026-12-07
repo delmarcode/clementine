@@ -31,8 +31,9 @@ keeps what an agent is apart from executing it:
 No process holds an agent or a run: a run's state is its row. In an app,
 Clementine owns that table, the Oban worker, the reaper that ends a dead
 node's runs as `interrupted`, and the drain, which at shutdown requeues
-runs that haven't yet called an unsafe tool, so another node can run them
-cleanly, and ends the rest as `interrupted`. The app keeps its
+each run with a checkpoint of the steps it settled, so another node
+continues it without repeating any, and ends as `interrupted` only a run
+whose unsafe tool outlived the shutdown's grace and was stopped mid-call. The app keeps its
 conversations in its own tables and answers a few questions in callbacks.
 There is no graph or chain DSL: what happens above a run is ordinary
 Elixir, or a durable loop (`Clementine.Loop`) when it must outlive a
@@ -291,8 +292,8 @@ Two declarations matter once runs are durable:
   `:allow`, `:require_approval`, or `{:deny, reason}`.
 - `retry: :safe` declares a tool free of external effects: running it
   twice is as good as once, so a run that has called only safe tools
-  has not acted on the world, and a drain may still requeue it. Any
-  other tool counts as unsafe.
+  has not acted on the world, and the reaper may requeue it. Any other
+  tool counts as unsafe.
 
 The built-in tools, `Clementine.Tools.ReadFile`, `WriteFile`, `ListDir`,
 `Search`, and `Bash`, refuse unless the context grants their capability

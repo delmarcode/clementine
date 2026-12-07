@@ -545,10 +545,20 @@ stop gathering and unwind. That signal is one message —
 `{:clementine, :drain}` — delivered to the process running
 `Runner.execute/2`. The rollout's blocking points (the provider stream,
 the tool await) match it, unwind, and the runner resolves the run:
-**requeue** if the effect fence is unset (the run silently survives the
-deploy — the worker's `{:finished, %{status: :queued}}` arm re-enqueues
-it), or **finish as `interrupted(:drain)`** if effects already fired — an
-immediate, labeled outcome instead of a two-minute reaped mystery.
+**requeue** with a checkpoint of the steps it settled, so the next claim
+continues from them and nothing runs twice, effects or not (the run
+survives the deploy: the worker's `{:finished, %{status: :queued}}` arm
+re-enqueues it), or **finish as `interrupted(:drain)`**, with the steps
+before the batch, when the drain killed a call that may have acted, whose
+outcome is unknown: an immediate, labeled outcome instead of a
+two-minute reaped mystery. A drain kills `retry: :safe` calls at once
+and lets the others run out for `Runner.execute/2`'s `:drain_grace`
+milliseconds (default `0`): pass your Oban `shutdown_grace_period` less
+the time the end takes to write, as `Clementine.Runs` does, and a call
+that finishes in it is a settled step the run continues from. One gap:
+a drain during an approved call closes the rest of its batch, so a
+second gated call in it reads "Not run" and its approval is never
+asked; the model sees that and may ask for the call again.
 
 Delivery is host wiring, and a `Registry` plus one shutdown-ordered
 GenServer is all it takes:

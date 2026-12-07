@@ -13,7 +13,7 @@ if Code.ensure_loaded?(Ecto.Migration) do
         subject_type: :fact,
         subject_id: :fact,
         input: {:content, "the prompt, or a loop's args"},
-        result: {:content, "a completed run's output"},
+        result: {:content, "a completed run's output, or the steps a loop child kept"},
         oban_job_id: :fact,
         metadata: {:content, "the app's, stored as given"},
         inserted_at: :fact,
@@ -415,7 +415,7 @@ if Code.ensure_loaded?(Ecto.Migration) do
         subject_type  text               what the run is about; at most one
         subject_id    text               active run per agent and subject
         input         jsonb              %{"prompt" => ...}
-        result        jsonb              %{"output" => ...} once completed
+        result        jsonb              %{"output" => ...} once completed; a loop child's kept steps otherwise
         oban_job_id   bigint             the run's current job
         metadata      jsonb              the app's, stored as given
         inserted_at, updated_at

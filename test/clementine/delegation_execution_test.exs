@@ -416,7 +416,15 @@ defmodule Clementine.DelegationExecutionTest do
       run =
         build_run(ref, [skills: [Notes]], context: %{signal: {:clementine, :drain}, run: self()})
 
-      assert {:finished, %Facts{status: :queued, suspension: nil}} = execute(run, store)
+      # Nothing that acted settled, so the run continues from its prompt:
+      # no child starts, and the checkpoint waits on nothing.
+      assert {:finished,
+              %Facts{
+                status: :queued,
+                suspension: %Clementine.Suspension{
+                  checkpoint: %Clementine.Checkpoint{pending: nil, messages: [_prompt]}
+                }
+              }} = execute(run, store)
     end
 
     test "honors a cancel flagged before it: the run ends cancelled, waiting on nothing",

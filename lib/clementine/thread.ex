@@ -39,27 +39,59 @@ defmodule Clementine.Thread do
     running turn and answers the message once the cancel completes; a
     turn waiting on a retry is dropped for it instead, since nothing is
     running. Messages queue in arrival order either way.
-  - `"on_failure"`: `"surface"` (the default) moves on from a turn that
-    failed; the host saw its `Clementine.Result.Failed`. `"retry"` runs
-    the turn again after `"retry_after_ms"` (default `300000`, five
-    minutes), under the same tag, when a retry can repeat nothing (below).
-  - `"retry_interrupted"`: `true` (the default) runs a turn whose node
-    died again at once, when the reaper's `Clementine.Result.Interrupted`
-    arrives, when a retry can repeat nothing.
+  - `"on_failure"`: `"retry"` (the default) continues a turn whose error
+    is retryable after `"retry_after_ms"` (default `60000`, a minute).
+    `"surface"` moves on from every failed turn; the host saw its
+    `Clementine.Result.Failed`.
+  - `"retry_interrupted"`: `true` (the default) continues a turn whose
+    node died before it had effects, at once, when the reaper's
+    `Clementine.Result.Interrupted` arrives.
 
-  A turn is retried only when its run had no effects (`effects?: false`
-  on the result: no tool that is not `retry: :safe` ran, the fence a
-  drain's requeue reads), so a retry never sends an email twice; and a
-  failed turn only when its error is retryable (`Clementine.Error`'s
-  `retryable?`: an overloaded or rate-limited provider, an outage, the
-  network). A refused, cut-off, or empty turn, an answer that did not
-  decode, and a turn out of iterations or time would get the same answer
-  again, so the thread moves on from it, as from any turn it does not
-  retry. A turn is retried at most once, whichever policy asked, and
-  the retry runs under the same tag, so `Clementine.Runs.child/2` finds
-  it where it found the first attempt. Args outside this contract end
-  the loop `failed` in its first step, with the reason in the run's
-  error.
+  ## Retries continue
+
+  A retry continues the turn from what its earlier attempt kept: the
+  same tag, so `Clementine.Runs.child/2` finds it where it found the
+  first attempt, and the same message. The retry reads the thread
+  before the message (`c:Clementine.Agent.history/1`), then the message,
+  then the steps the attempt kept (its result's `messages`), and its
+  model goes on from the last tool result, with no prompt of its own.
+  It sees every tool call that ran and what it answered, so it repeats
+  none of them: an email sent before the provider failed is sent once,
+  and the customer still gets the reply. With no steps kept, the retry
+  starts from the message, as the first attempt did. The retry's own
+  result holds only its own steps, so a host that stores every attempt's
+  `messages` in the order the attempts ended, after the message, holds
+  each step once (`guides/runtime.md`).
+
+  The thread retries:
+
+  - a failed turn whose error is retryable (`Clementine.Error`'s
+    `retryable?`: an overloaded or rate-limited provider, an outage, the
+    network, a stalled stream), with or without effects. Only a provider
+    call fails that way, and the engine makes one only after every tool
+    call before it settled, so the kept steps show every effect;
+  - an interrupted turn with no effects (`effects?: false`: no tool that
+    is not `retry: :safe` ran). The reaper's interrupt carries no steps,
+    so its retry starts from the message, which repeats nothing that
+    acted.
+
+  It moves on from everything else. A refused, cut-off, or empty turn,
+  an answer that did not decode, and a turn out of iterations or time
+  would get the same answer again. A cancel asked the turn to stop; the
+  next message's turn reads what it kept. A turn reaped after it had
+  effects kept no steps, so a retry could repeat them. A turn is retried
+  at most once, whichever policy asked: the messages queued behind it
+  wait while it does, and a provider still failing a minute later is an
+  outage the host surfaces. The provider client retries only 429, 529,
+  and transport errors itself, so a 500 or a mid-stream overload reaches
+  the thread at once and costs the minute. Under `"queue"` the retry
+  answers its message without the messages sent during the wait; they
+  get their own turns after it. Args outside this contract end the loop
+  `failed` in its first step, with the reason in the run's error.
+
+  The thread stores its policy when it starts, so a changed default
+  reaches only threads started after the deploy; a standing thread keeps
+  the one it started with.
 
   ## Messages
 
@@ -71,6 +103,9 @@ defmodule Clementine.Thread do
     stores it.
   - `"actor"`: `[type, id]`, both nonblank, whose authority this one turn
     acts with; the loop's actor otherwise.
+
+  `%{"stop" => id}` is no message to answer but a stop ("Stopping",
+  below).
 
   A message outside this contract fails its step and walks the poison
   path: dead-lettered at the threshold, the thread informed, the next
@@ -88,6 +123,15 @@ defmodule Clementine.Thread do
   its `Cancelled` completion and answers the next message. On the loop,
   it ends the thread: the turn in flight is cancelled and the messages
   still waiting are kept as dead letters.
+
+  A turn waiting out its retry delay has no run to cancel. Send the
+  thread `%{"stop" => id}` (`Clementine.Runs.send/3`), `id` the turn's
+  message id: a turn waiting on its retry is dropped, so no retry
+  starts, and the thread answers the next message; a running turn is
+  cancelled, as `Clementine.Runs.cancel/1` on it would, and is not
+  retried whatever its end. So a host's stop button can send it
+  whatever the turn is doing. A stop for a message whose turn is not
+  in flight changes nothing.
   """
 
   use Clementine.Loop, key: "thread", state_version: 1, vocabulary: [:turn, :retry]
@@ -96,8 +140,8 @@ defmodule Clementine.Thread do
   alias Clementine.{Error, Result}
 
   @busy ~w(queue interrupt)
-  @on_failure ~w(surface retry)
-  @default_retry_after_ms :timer.minutes(5)
+  @on_failure ~w(retry surface)
+  @default_retry_after_ms :timer.minutes(1)
 
   @impl Clementine.Loop
   def init(args) when is_map(args) do
@@ -111,6 +155,29 @@ defmodule Clementine.Thread do
   end
 
   @impl Clementine.Loop
+  # A stop for the turn in flight: a running turn is cancelled, and one
+  # waiting on its retry is dropped. Anything else is no stop of this
+  # thread's.
+  def handle({:message, %{"stop" => id} = stop}, state) do
+    unless map_size(stop) == 1 and nonblank?(id) do
+      raise ArgumentError,
+            "a thread stop is %{\"stop\" => id}, the id of the message whose turn to " <>
+              "stop, got: #{inspect(stop)}"
+    end
+
+    case state["turn"] do
+      %{"id" => ^id, "phase" => "running"} ->
+        {:ok, put_phase(state, "stopping"), [{:cancel, {:turn, id}}]}
+
+      %{"id" => ^id, "phase" => "retry_wait"} ->
+        {:ok, state, actions} = advance(state)
+        {:ok, state, [{:cancel_timer, {:retry, id}} | actions]}
+
+      _not_in_flight ->
+        {:ok, state, []}
+    end
+  end
+
   def handle({:message, message}, state) do
     message = message!(message)
     {state, message} = identify(state, message)
@@ -139,9 +206,9 @@ defmodule Clementine.Thread do
   end
 
   def handle({:completed, {:turn, id}, result}, %{"turn" => %{"id" => id} = turn} = state) do
-    # A turn cancelled for the message at the head of the queue is over,
-    # and so is one retried once already.
-    retry = if turn["phase"] != "interrupting" and not turn["retried"], do: retry(result, state)
+    # A turn cancelled for the message at the head of the queue, or
+    # stopped, is over, and so is one retried once already.
+    retry = if turn["phase"] == "running" and not turn["retried"], do: retry(result, state)
 
     case retry do
       :later ->
@@ -175,13 +242,15 @@ defmodule Clementine.Thread do
   # was dead-lettered. The mailbox never jams; nothing to decide.
   def handle({:input_failed, _ref, _error}, state), do: {:ok, state, []}
 
-  # A turn runs again only when that repeats nothing. Its run had no
+  # A turn runs again only when that repeats nothing; the worker
+  # continues it from the steps earlier attempts kept. A failure's error
+  # is one the same request can get past (`retryable?`), which only a
+  # provider call raises, after every batch before it settled, so its
+  # kept steps show every effect. An interrupt's may not (the reaper's
+  # keeps none, a drain's drops the call it killed), so it needs no
   # effects: `false`, the fence a drain's requeue reads, and never nil,
-  # which is a lifecycle that did not say. A failure's error is one the
-  # same request can get past (`retryable?`); a refused, cut-off, or
-  # empty turn, an answer that did not decode, and a turn out of
-  # iterations or time get the same answer again.
-  defp retry(%Result.Failed{effects?: false, error: %Error{retryable?: true}}, state),
+  # which is a lifecycle that did not say.
+  defp retry(%Result.Failed{error: %Error{retryable?: true}}, state),
     do: if(state["on_failure"] == "retry", do: :later)
 
   defp retry(%Result.Interrupted{effects?: false}, state),
@@ -195,7 +264,7 @@ defmodule Clementine.Thread do
     with :ok <- known_keys(args),
          {:ok, agent} <- agent(args),
          {:ok, busy} <- choice(args, "busy", @busy, "queue"),
-         {:ok, on_failure} <- choice(args, "on_failure", @on_failure, "surface"),
+         {:ok, on_failure} <- choice(args, "on_failure", @on_failure, "retry"),
          {:ok, retry_after_ms} <- retry_after_ms(args),
          {:ok, retry_interrupted} <- retry_interrupted(args) do
       {:ok,
@@ -332,13 +401,16 @@ defmodule Clementine.Thread do
 
   # The child: the agent, the prompt, the message's metadata on the row,
   # and its actor when it names one. Subject and actor otherwise default
-  # to the loop's own.
-  defp run(state, %{"id" => id, "message" => message}) do
+  # to the loop's own. A retry continues from what the attempt before it
+  # kept.
+  defp run(state, %{"id" => id, "message" => message} = turn) do
     child = %{
       "agent" => state["agent"],
       "prompt" => message["prompt"],
       "metadata" => Map.get(message, "metadata", %{})
     }
+
+    child = if turn["retried"], do: Map.put(child, "continue", true), else: child
 
     child =
       case Map.get(message, "actor") do
@@ -409,6 +481,9 @@ defmodule Clementine.Thread do
       end
     end
 
+    defp stop?(%{"stop" => _id}), do: true
+    defp stop?(_message), do: false
+
     defp stored_state(%AgentRun{envelope: nil}), do: nil
 
     defp stored_state(%AgentRun{envelope: data}) do
@@ -426,7 +501,7 @@ defmodule Clementine.Thread do
     defp pending_ids(loop_id, seq) do
       loop_id
       |> Clementine.Runs.pending(limit: @pending_window)
-      |> Enum.filter(&(&1.input.kind == :message))
+      |> Enum.filter(&(&1.input.kind == :message and not stop?(&1.input.payload)))
       |> Enum.map_reduce(seq, fn stored, seq ->
         case stored.input.payload do
           %{"id" => id} when not is_nil(id) -> {id, seq}

@@ -662,6 +662,50 @@ defmodule Clementine.LLM.AnthropicBindingTest do
       assert [_turn_two_thinking] = sent_thinking()
     end
 
+    test "a retry continuing after a skill's load ends its request on the load, and its " <>
+           "replay keeps every turn's thinking" do
+      agent = agent(skills: [Notes])
+
+      # The first attempt loads the skill; the provider fails the call
+      # after it.
+      assert {:error, %Result.Failed{messages: kept}} =
+               turn(agent, [], "Take a note.", [
+                 [
+                   {:thinking, "Load."},
+                   {:tool_use, "toolu_1", "use_skill", %{"name" => "notes"}}
+                 ],
+                 [{:error, "overloaded_error"}]
+               ])
+
+      assert [_load, _result, %SystemMessage{skill: "notes"}, %AssistantMessage{content: []}] =
+               kept
+
+      # The retry goes on from the kept steps. Its request ends on the
+      # system message: the empty turn closing them goes out, rather than
+      # as "(no reply)", an assistant turn the model would continue.
+      flush_requests()
+      test = self()
+
+      expect(Clementine.LLM.MockClient, :stream, fn model, system, messages, tools, opts ->
+        send(test, {:request, {model, system, messages, tools, opts}})
+        Fake.stream(model, system, messages, tools, opts, hd(answer("Noted.")))
+      end)
+
+      assert {:ok, %Result.Completed{messages: [_noted]} = completed} =
+               Clementine.run(agent, "Take a note.", continues: kept)
+
+      {model, system, messages, tools, opts} = last_request()
+      {body, _binding, _dropped} = Anthropic.request(model, system, messages, tools, opts)
+      assert %{"role" => "system"} = List.last(body["messages"])
+
+      # Stored in the order the attempts ended, the thread replays under
+      # the strict fake: the closing turn goes out before the answer too.
+      thread = [completed.input_message | kept] ++ completed.messages
+      flush_requests()
+      _thread = turn!(agent, thread, "Again.", answer("Again."))
+      assert [_load_thinking, _noted_thinking] = sent_thinking()
+    end
+
     test "two skills loaded in one batch add their tools in consecutive system messages" do
       agent = agent(skills: [Notes, Drafts])
 

@@ -227,17 +227,24 @@ end
   "Models that bind their thinking").
 - The conversation is the app's data, in its own table. Store the
   user's message when it arrives, and name it in the turn's metadata
-  (`"message_id"`): `history/1` reads what came before it. Store what
-  each turn said in `run_finished/2`, for a `Result.Failed` as for a
-  `Result.Completed`: `result.messages` alone (a failed turn's are the
-  steps it completed, its tool calls and a sent email, and the next
-  turn must see them), after the message it answers. Never append
-  `[input_message | messages]` at the end: a thread's `"retry"` ends
-  the same turn twice, so the prompt is stored twice, and an
-  interrupted or cancelled turn carries no `input_message`, so its
-  prompt is lost. Store them as
-  `jsonb` through `Clementine.LLM.Message.to_map/1`, and read them back
-  with `from_map/1`.
+  (`"message_id"`): `history/1` reads what came before it. In
+  `run_finished/2`, store every run's `result.messages`, whatever ended
+  it, in the order the runs ended, after the message it answers: a
+  completed turn's, and the steps a failed, cancelled, or interrupted
+  one settled (its tool calls, a sent email), which the next turn must
+  see. A thread's retry is a second run of the same turn, which
+  continues from the first one's steps and returns only its own, so the
+  thread holds each step once: `[message, first run's messages, retry's
+  messages]`. `history/1` returns the same messages on every attempt:
+  the thread before the message, never the message or an earlier
+  attempt's steps. Key a turn's messages by its message, not `run.id` (the
+  retry is a new run with the same metadata), with idempotency keys per
+  run, so a retry's messages stay with their turn when another message
+  arrived meanwhile. Never append `[input_message | messages]`: the
+  retry would store the prompt twice, and a cancel or an interrupt
+  carries no `input_message`. Store them as `jsonb` through
+  `Clementine.LLM.Message.to_map/1`, and read them back with
+  `from_map/1`.
 - One turn is one run with subject `{"conversation", id}`, so a second
   turn while one is in flight, of this agent or another, returns
   `{:error, :active_run_exists}`.
@@ -375,15 +382,18 @@ the message.
   `Runs.active(subject, kind: :loop)`; store nothing on the thread.
 - The args are the thread's policy: `"agent"`, the turn agent's key;
   `"busy"`, `"queue"` (the default) or `"interrupt"`, what a message does
-  while a turn runs; `"on_failure"`, `"surface"` (the default) or
-  `"retry"` after `"retry_after_ms"` (five minutes); `"retry_interrupted"`
-  (`true`), one immediate retry of a turn whose node died. A turn is
-  retried at most once, under the same tag, and only when its run had no
-  effects (`effects?: false` on the result: it called no tool that is
-  not `retry: :safe`, no delegate it asked did, and none was still
-  running when the turn ended waiting on it); a failed one only
-  on a retryable error (an overloaded provider, an outage, a stalled
-  stream), never a refusal, a cut, or `:empty`.
+  while a turn runs; `"on_failure"`, `"retry"` (the default) after
+  `"retry_after_ms"` (a minute) or `"surface"`; `"retry_interrupted"`
+  (`true`), one immediate retry of a turn whose node died before it had
+  effects. A retry continues the turn: under the same tag, it reads the
+  message and then the steps the failed run kept, and the model goes on
+  from the last tool result, so nothing that ran runs again. It retries
+  a failed turn on a retryable error (an overloaded provider, an outage,
+  a stalled stream), with or without effects, never a refusal, a cut,
+  or `:empty`; an interrupted one only with `effects?: false` (the
+  reaper keeps no steps); never a cancel. At most once per turn. A
+  thread stores its policy at its start: a new default reaches only
+  threads started after the deploy.
   Bad args end the loop `failed` in its first step.
 - `send/3` appends the message, wakes the loop, and enqueues its step in
   one transaction. Inside the caller's transaction they commit with it
@@ -420,6 +430,10 @@ the message.
 - `Runs.cancel/1` on the turn (`Runs.active(subject)`) stops it and the
   thread answers the next message; on the loop, it ends the thread,
   cancels the turn in flight, and keeps queued messages as dead letters.
+  A turn waiting out its retry delay has no run: send the thread
+  `%{"stop" => message_id}` (`send/3`), which drops the retry, or
+  cancels the turn if it runs (and it is not retried). A stop button can
+  always send that.
   Both outside a transaction. Deleting the thread is `Runs.cancel(loop.id)`,
   then `Runs.purge(subject)` once the loop has ended.
 - A turn's end is one rule, whichever way it comes. A turn cancelled in
@@ -716,10 +730,29 @@ use Clementine.Agent, key: "grader", model: "claude-sonnet-5-5", instructions: "
   `messages` are its finished tool calls and their results, closed by
   an assistant message of no content, without the turn that failed
   (`[]` when no step finished). Store them like a completed turn's, or
-  the next turn repeats what the tools did; the user's message was
-  stored when it arrived, so a retry never stores it twice.
-- A thread retries neither a refused, cut-off, or empty turn nor one
-  whose tools had effects, whatever `"on_failure"` says.
+  the next turn repeats what the tools did, and store a retry's after
+  them: it continued from them and returns only its own steps.
+- A cancelled or interrupted run keeps its settled steps the same way
+  (`messages`); store them too. A cancel or a wait ceiling that ends a
+  queued or parked run keeps what its checkpoint shows settled (a send
+  before an approval park; the parked call reads "Not run"). Only the
+  reaper's interrupt of a dead node's run has none.
+- A drain does not end a run that can go on: a tool call that may act
+  runs out within Oban's `shutdown_grace_period` (less a few seconds
+  for the end's write), and the run is requeued with a checkpoint of
+  what it settled and continues on the next node. Only a call that
+  outlives that grace is killed, and its run ends `interrupted`. A
+  grace of three seconds or less leaves none.
+- A retry of an attempt that had effects but whose row holds no kept
+  steps (an older version ended it, or the reaper) fails
+  `:continuation_unavailable` without running. Deploy the version that
+  brings continuations with the agents queue drained: an older node
+  ignores `"continue"`.
+- A thread retries a turn that failed on a retryable error by
+  continuing it from its kept steps, so an email sent before the
+  provider failed goes once and the customer is still answered. It
+  never retries a refused, cut-off, or empty turn, a cancel, or a turn
+  the reaper ended after it had effects.
 
 ## Prompt caching
 
