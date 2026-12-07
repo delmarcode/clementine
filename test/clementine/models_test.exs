@@ -16,16 +16,17 @@ defmodule Clementine.ModelsTest do
     test "cover section 2's models and the legacy ids, each with its source and read date" do
       ids = Enum.map(Models.list(), & &1.id)
 
-      for id <- ~w(claude-fable-5-1 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5
-                   claude-sonnet-5 claude-opus-5 claude-haiku-4-5 claude-opus-4-8
-                   claude-sonnet-4-20250514 claude-opus-4-1-20250805
-                   gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna gpt-5.6-sol gpt-5) do
+      for id <- ~w(claude-fable-5-2 claude-mythos-5-2 claude-fable-5-1 claude-opus-5-5
+                   claude-sonnet-5-5 claude-haiku-5-5 claude-sonnet-5 claude-opus-5
+                   claude-haiku-4-5 claude-opus-4-8 claude-sonnet-4-20250514
+                   claude-opus-4-1-20250805 gpt-6.2-astra gpt-6.2-sol gpt-6-astra gpt-6.1-sol
+                   gpt-6.1-terra gpt-6-luna gpt-5.6-sol gpt-5) do
         assert id in ids, id
       end
 
       for model <- Models.list() do
         assert model.source =~ ~r{^https://}, model.id
-        assert model.read == ~D[2026-11-01], model.id
+        assert model.read == ~D[2026-12-06], model.id
       end
     end
 
@@ -44,7 +45,7 @@ defmodule Clementine.ModelsTest do
       assert Models.get!("gpt-6.1-sol").cache.ttls == [:thirty_minutes, :twelve_hours]
       assert Models.get!("gpt-5").cache.ttls == []
 
-      assert %{status: :deprecated, retires_on: ~D[2026-12-11], replacement: "gpt-5.6-sol"} =
+      assert %{status: :deprecated, retires_on: ~D[2026-12-11], replacement: "gpt-6.2-sol"} =
                Models.get!("gpt-5").lifecycle
     end
 
@@ -79,7 +80,7 @@ defmodule Clementine.ModelsTest do
     test "newest/1 is the active model in a line released last" do
       assert Models.newest(:sonnet).id == "claude-sonnet-5-5"
       assert Models.newest(:haiku).id == "claude-haiku-5-5"
-      assert Models.newest(:sol).id == "gpt-6.1-sol"
+      assert Models.newest(:sol).id == "gpt-6.2-sol"
       assert Models.newest(:no_such_line) == nil
     end
   end
@@ -195,10 +196,10 @@ defmodule Clementine.ModelsTest do
         assert %Model{} = Models.get(id), id
       end
 
-      assert %Model{lifecycle: %{status: :deprecated, replacement: "gpt-6-sol"}} =
+      assert %Model{lifecycle: %{status: :deprecated, replacement: "gpt-6.2-sol"}} =
                Models.get("gpt-5.1")
 
-      for {old, new} <- [{"gpt-5-mini", "gpt-5.6-terra"}, {"gpt-5-nano", "gpt-5.6-luna"}] do
+      for {old, new} <- [{"gpt-5-mini", "gpt-6.1-terra"}, {"gpt-5-nano", "gpt-6-luna"}] do
         assert Models.get(old).lifecycle.replacement == new
       end
 
@@ -248,6 +249,97 @@ defmodule Clementine.ModelsTest do
 
       assert Models.get("claude-mythos-5-1").platforms[:bedrock].id ==
                "anthropic.claude-mythos-5-1"
+    end
+  end
+
+  describe "the sheets re-read on 2026-12-06" do
+    test "GPT-5.6 Sol carries its regular price, short and long" do
+      assert %{
+               input: 5_000_000,
+               output: 30_000_000,
+               cache_read: 500_000,
+               cache_write: %{thirty_minutes: 6_250_000, twelve_hours: 12_500_000},
+               over: %{
+                 prompt_tokens: 272_000,
+                 input: 10_000_000,
+                 output: 45_000_000,
+                 cache_read: 1_000_000,
+                 cache_write: %{thirty_minutes: 12_500_000, twelve_hours: 25_000_000}
+               },
+               read: ~D[2026-12-06]
+             } = Models.get!("gpt-5.6-sol").prices
+    end
+
+    test "GPT-6.2 Astra and Sol lead their lines, refuse effort none, and bind their reasoning" do
+      assert Models.newest(:astra).id == "gpt-6.2-astra"
+
+      for {id, input, output} <- [
+            {"gpt-6.2-astra", 8_000_000, 40_000_000},
+            {"gpt-6.2-sol", 2_000_000, 10_000_000}
+          ] do
+        model = Models.get!(id)
+        assert model.released_on == ~D[2026-11-17], id
+        assert {model.context, model.max_output} == {1_050_000, 128_000}, id
+
+        assert %{
+                 efforts: [:low, :medium, :high, :xhigh, :max],
+                 default_effort: nil,
+                 binding: :prefix
+               } =
+                 model.thinking
+
+        assert model.rejects == [:temperature, :top_p]
+        assert model.cache.ttls == [:thirty_minutes, :twelve_hours]
+        assert %{input: ^input, output: ^output, over: %{prompt_tokens: 272_000}} = model.prices
+        assert Keyword.keys(model.platforms) == [:openai]
+      end
+
+      assert {:error, message} = Clementine.LLM.Policy.resolve("gpt-6.2-sol", effort: :none)
+      assert message =~ "effort"
+    end
+
+    test "Claude Fable 5.2 and Mythos 5.2 lead their lines; Bedrock serves them only off its Messages endpoint" do
+      assert Models.newest(:fable).id == "claude-fable-5-2"
+      assert Models.newest(:mythos).id == "claude-mythos-5-2"
+
+      for id <- ~w(claude-fable-5-2 claude-mythos-5-2) do
+        model = Models.get!(id)
+        assert model.released_on == ~D[2026-11-09], id
+        assert model.lifecycle.retires_not_before == ~D[2027-11-09], id
+        assert %{types: [:adaptive], default_effort: :high, binding: :prefix} = model.thinking
+        assert :forced_tool_choice in model.rejects
+        assert model.features.mid_conversation_system and model.features.inline_tools
+        assert model.cache.min_prefix == 512
+
+        assert %{input: 8_000_000, output: 40_000_000, cache_read: 200_000} = model.prices
+        assert model.prices.cache_write == %{five_minutes: 10_000_000, one_hour: 16_000_000}
+        refute Keyword.has_key?(model.platforms, :bedrock), id
+      end
+
+      assert Keyword.keys(Models.get!("claude-fable-5-2").platforms) ==
+               [:anthropic, :vertex, :foundry, :claude_on_aws]
+
+      assert Keyword.keys(Models.get!("claude-mythos-5-2").platforms) ==
+               [:anthropic, :vertex, :foundry]
+    end
+
+    test "Sonnet 4.5 is retired under both ids, Opus 4.5 deprecated, Mythos Preview off Bedrock" do
+      for id <- ~w(claude-sonnet-4-5 claude-sonnet-4-5-20250929) do
+        assert {:error, message} = Clementine.LLM.Policy.resolve(id)
+        assert message =~ ~s(is retired; its replacement is "claude-sonnet-5-5"), id
+        assert Models.get!(id).lifecycle.retires_on == ~D[2026-11-30]
+      end
+
+      for id <- ~w(claude-opus-4-5 claude-opus-4-5-20251101) do
+        assert %{
+                 status: :deprecated,
+                 deprecated_on: ~D[2026-11-23],
+                 retires_on: ~D[2027-01-22],
+                 replacement: "claude-opus-5-5"
+               } = Models.get!(id).lifecycle
+      end
+
+      assert Keyword.keys(Models.get!("claude-mythos-preview").platforms) == [:anthropic]
     end
   end
 

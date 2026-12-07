@@ -3,7 +3,7 @@ defmodule Clementine.LLM.PricingTest do
   A model's `prices:` fact: what a priced model must say, checked at boot,
   its tier, the cache write rate picked by the TTL the call is billed at,
   and the list prices the shipped sheets carry. The `@card` rates are
-  illustrative; the shipped ones are the vendors', read 2026-11-01.
+  illustrative; the shipped ones are the vendors', read 2026-12-06.
   """
 
   use ExUnit.Case, async: false
@@ -272,7 +272,7 @@ defmodule Clementine.LLM.PricingTest do
                cache_write: 2_500_000,
                over: nil,
                source: "https://platform.claude.com/docs/en/about-claude/pricing",
-               read: ~D[2026-11-01]
+               read: ~D[2026-12-06]
              } = Pricing.of("claude-sonnet-5-5")
 
       assert %Pricing{cache_write: 4_000_000} =
@@ -331,7 +331,7 @@ defmodule Clementine.LLM.PricingTest do
       # page still lists them. Mythos Preview's input and output rates are
       # on its own page.
       for model <- Models.list(), model.lifecycle.status != :retired do
-        assert %Pricing{currency: "USD", source: source, read: ~D[2026-11-01]} = model.prices,
+        assert %Pricing{currency: "USD", source: source, read: ~D[2026-12-06]} = model.prices,
                "#{model.id} ships no prices"
 
         assert source in [
@@ -358,10 +358,11 @@ defmodule Clementine.LLM.PricingTest do
 
       assert Enum.sort(retired_priced) ==
                Enum.sort([
+                 "claude-sonnet-4-5-20250929",
+                 "claude-sonnet-4-5",
                  "claude-opus-4-1-20250805",
                  "claude-opus-4-20250514",
                  "claude-sonnet-4-20250514",
-                 "claude-3-5-haiku-20241022",
                  "o4-mini",
                  "gpt-4.1-nano"
                ])
@@ -413,6 +414,8 @@ defmodule Clementine.LLM.PricingTest do
 
       read = fn id -> Models.get!(id).prices.cache_read / Models.get!(id).prices.input end
 
+      assert read.("claude-fable-5-2") == 0.025
+      assert read.("claude-mythos-5-2") == 0.025
       assert read.("claude-fable-5-1") == 0.025
       assert read.("claude-opus-5-5") == 0.05
       assert read.("claude-sonnet-5-5") == 0.05
@@ -420,6 +423,8 @@ defmodule Clementine.LLM.PricingTest do
       assert read.("claude-haiku-5-5") == 0.1
       assert read.("gpt-6.1-terra") == 0.05
       assert read.("gpt-6.1-sol") == 0.05
+      assert read.("gpt-6.2-astra") == 0.05
+      assert read.("gpt-6.2-sol") == 0.05
       assert read.("gpt-6-astra") == 0.1
     end
 
@@ -433,6 +438,8 @@ defmodule Clementine.LLM.PricingTest do
 
       assert tiers == %{
                "claude-haiku-5-5" => 100_000,
+               "gpt-6.2-astra" => 272_000,
+               "gpt-6.2-sol" => 272_000,
                "gpt-6.1-terra" => 272_000,
                "gpt-6.1-sol" => 272_000,
                "gpt-6-luna" => 272_000,

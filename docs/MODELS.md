@@ -115,18 +115,25 @@ Clementine.Models.get!("claude-sonnet-5-5")
 #=>             cache_read: 100_000, cache_write: %{five_minutes: 2_500_000, one_hour: 4_000_000},
 #=>             over: nil, source: "https://platform.claude.com/docs/en/about-claude/pricing", ...},
 #=>   platforms: [anthropic: %{...}, bedrock: %{id: "anthropic.claude-sonnet-5-5", lifecycle: :partner}, ...],
-#=>   source: "https://platform.claude.com/docs/en/models/sonnet-5-5/overview", read: ~D[2026-11-01]
+#=>   source: "https://platform.claude.com/docs/en/models/sonnet-5-5/overview", read: ~D[2026-12-06]
 #=> }
 ```
 
 `Clementine.Model` documents every fact. Each sheet carries the page it
 was read from and the date; the vendor modules list the pages behind
-the facts. Shipped today, read 2026-11-01:
+the facts. Shipped today, read 2026-12-06:
 
 | Vendor | Active | Deprecated | Retired |
 |---|---|---|---|
-| Anthropic | `claude-fable-5-1`, `claude-mythos-5-1`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`, `claude-mythos-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-opus-4-5` (and `-20251101`), `claude-haiku-4-5` (and `-20251001`) | `claude-mythos-preview` (no date set), `claude-sonnet-4-5` (and `-20250929`), retiring 2026-11-30 | `claude-opus-4-1-20250805`, `claude-opus-4-20250514`, `claude-sonnet-4-20250514`, and every older id the deprecations page lists (Claude 3.x, 2.x, 1.x, Instant), each naming its replacement |
-| OpenAI | `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro` (does not stream, so no agent runs it), `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro` (shut down 2026-12-11), `gpt-4.1`, `gpt-4.1-mini` (2027-01-14), `gpt-5.1`, `gpt-5.4-nano` (2027-04-01) | `o4-mini`, `gpt-4.1-nano` (shut down 2026-10-23) |
+| Anthropic | `claude-fable-5-2`, `claude-mythos-5-2`, `claude-fable-5-1`, `claude-mythos-5-1`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`, `claude-mythos-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5` (and `-20251001`) | `claude-mythos-preview` (no date set), `claude-opus-4-5` (and `-20251101`), retiring 2027-01-22 | `claude-sonnet-4-5` (and `-20250929`, retired 2026-11-30), `claude-opus-4-1-20250805`, `claude-opus-4-20250514`, `claude-sonnet-4-20250514`, and every older id the deprecations page lists (Claude 3.x, 2.x, 1.x, Instant), each naming its replacement |
+| OpenAI | `gpt-6.2-astra`, `gpt-6.2-sol` (see below), `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro` (does not stream, so no agent runs it), `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro` (shut down 2026-12-11), `gpt-4.1`, `gpt-4.1-mini` (2027-01-14), `gpt-5.1`, `gpt-5.4-nano` (2027-04-01) | `o4-mini`, `gpt-4.1-nano` (shut down 2026-10-23) |
+
+Don't move an agent to GPT-6.2 Astra or Sol until OPS-307 lands. From
+GPT-6.2, OpenAI appends top-level `instructions` after `input` and bills
+them uncached even on a cache hit, and Clementine's OpenAI client sends
+an agent's system prompt as `instructions`. `mix clementine.models`
+shows `gpt-6.2-sol` as the newest Sol, and nothing in its row says
+this.
 
 The read side:
 
@@ -146,7 +153,8 @@ platform it lists that Clementine can send to. The platform entries on
 Claude sheets follow one scheme, the endpoint each platform's Messages
 client sends to: `bedrock:` is Bedrock's Messages endpoint
 (`anthropic.<id>`), so a model Bedrock serves only through InvokeModel
-(Opus 4.6, Sonnet 4.6, the 4.5 snapshots, older) has no entry;
+(Fable and Mythos 5.2, Opus 4.6, Sonnet 4.6, the 4.5 snapshots, older)
+has no entry;
 `foundry:` is the default deployment name, and takes no mid-conversation
 system messages; `vertex:` is the dateless id from the 4.6 generation on
 and `<alias>@<date>` before it, and `claude_on_aws:` the Claude API's
@@ -197,10 +205,10 @@ the same:
 
 | Warning | When |
 |---|---|
-| deprecated | the sheet's status is `:deprecated`; it names the vendor's retirement or shutdown date and replacement (gpt-5, Sonnet 4.5) |
+| deprecated | the sheet's status is `:deprecated`; it names the vendor's retirement or shutdown date and replacement (gpt-5, Opus 4.5) |
 | not-sooner-than date passed | the day after `retires_not_before`, the date the vendor promised the model until: it may now retire it with notice (Haiku 4.5, from 2026-10-16) |
 | shutdown date reached | from the day of `retires_on`, a retirement or shutdown date the vendor set: its own error ends the runs that reach the model (gpt-5, from 2026-12-11) |
-| stale sheets | the newest `read` date among one vendor's sheets that Clementine ships is more than 120 days old (this release's, 2026-11-01 for both, from 2027-03-02): upgrade Clementine, or run `mix clementine.models --check` |
+| stale sheets | the newest `read` date among one vendor's sheets that Clementine ships is more than 120 days old (this release's, 2026-12-06 for both, from 2027-04-06): upgrade Clementine, or run `mix clementine.models --check` |
 
 A retired model gives none of these: boot refuses it.
 
@@ -453,7 +461,8 @@ for that platform.
 
 - Foundry has no mid-conversation system messages (Anthropic's platform
   table, read 2026-11-01), so a skill's load folds into the system
-  prompt and `tools` there.
+  prompt and `tools` there. Anthropic's pages read 2026-12-06 add
+  Foundry to the platforms that take them and inline tools (OPS-308).
 - Bedrock and Vertex take mid-conversation system messages, but
   Anthropic's mid-conversation system messages page documents a tool
   defined inside one (the `inline-tools-2026-09-15` beta) on the Claude
@@ -491,7 +500,7 @@ agent    model              platform   lifecycle                              ne
 chat     claude-sonnet-5    anthropic  active, retires not before 2027-06-30  claude-sonnet-5-5  binding none->prefix; thinking +between_tools -off; cache read 0.1x->0.05x; min prefix 1024->512
 weather  claude-sonnet-5-5  anthropic  active, retires not before 2027-09-28  -                  -
 
-Clementine's model sheets were read 2026-11-01. mix clementine.models --check compares them with the vendors' Models APIs.
+Clementine's model sheets were read 2026-12-06. mix clementine.models --check compares them with the vendors' Models APIs.
 ```
 
 - **Which agents.** Every module that implements `Clementine.Agent` in
@@ -771,7 +780,7 @@ the call's TTL with `Clementine.LLM.Pricing.of/2`.
 | `currency` | An ISO 4217 code, `"USD"`. Every priced model, shipped and the app's, names the same one, so costs add up: an app that pays in another prices every model it runs in it, and sets `prices: nil` on the rest. |
 | `input` | Uncached input. |
 | `output` | Output, reasoning included. |
-| `cache_read` | Input read from the provider's prompt cache. The sheet's own rate: 0.025x input on Fable and Mythos 5.1, 0.05x on Opus and Sonnet 5.5 and GPT-6.1 Terra and Sol, 0.1x on most others. Never derive it from `input`. |
+| `cache_read` | Input read from the provider's prompt cache. The sheet's own rate: 0.025x input on Fable and Mythos 5.1 and 5.2, 0.05x on Opus and Sonnet 5.5, GPT-6.1 Terra and Sol, and GPT-6.2 Astra and Sol, 0.1x on most others. Never derive it from `input`. |
 | `cache_write` | Input written to it: one rate, or a rate per cache TTL. |
 | `over` | A tier: `prompt_tokens`, and the four rates a call whose prompt is over it pays (below). |
 | `source`, `read` | Where the numbers came from, and when (optional on an override). |
@@ -816,7 +825,7 @@ second set of rates:
     cache_write: [five_minutes: 0.125, one_hour: 0.20],
     over: [prompt_tokens: 100_000, input: 0.50, output: 2.50, cache_read: 0.05,
            cache_write: [five_minutes: 0.625, one_hour: 1.00]],
-    source: "https://platform.claude.com/docs/en/about-claude/pricing", read: ~D[2026-11-01]
+    source: "https://platform.claude.com/docs/en/about-claude/pricing", read: ~D[2026-12-06]
   ]
 ]
 ```
@@ -831,29 +840,24 @@ cached ones. Each call is priced on its own, so a run's summed usage is
 not a call's: price each call, as the trace and telemetry do, and sum
 the costs.
 
-The tiers the shipped sheets carry, read 2026-11-01:
+The tiers the shipped sheets carry, read 2026-12-06:
 
 | Model | Over | The tier |
 |---|---|---|
 | `claude-haiku-5-5` | 100,000 prompt tokens | 5x every rate |
-| `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-pro` | 272,000 input tokens | 2x input, cache reads, and writes; 1.5x output |
+| `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.4`, `gpt-5.4-pro` | 272,000 input tokens | 2x input, cache reads, and writes; 1.5x output |
 
 Every other Claude 4.6 and later model bills its whole 1M window at one
 rate, the older Claude models have 200,000-token windows, and OpenAI
 lists no long rates for GPT-5.4 mini and nano, GPT-5.2, GPT-5.1, the
 GPT-5 models, or GPT-4.1 and its mini.
 
-Two shipped prices come with a caveat:
-
-- **GPT-5.6 Sol's are promotional.** OpenAI's pricing page holds $4/$20
-  "at least through November 21, 2026" and gives no regular price
-  (GPT-5.5 lists $5/$30). After that date, re-read the page, or override
-  `prices:` with what the app is billed.
-- **Claude Mythos Preview's** input and output rates ($25/$125) are on
-  its own page (anthropic.com/glasswing), for after the research
-  preview. Its cache rates are the pricing page's multipliers for every
-  model it names no other rate for: 1.25x input for a 5-minute write,
-  2x for an hour, 0.1x for a hit.
+One shipped price comes with a caveat: **Claude Mythos Preview's**
+input and output rates ($25/$125) are on its own page
+(anthropic.com/glasswing), for after the research preview. Its cache
+rates are the pricing page's multipliers for every model it names no
+other rate for: 1.25x input for a 5-minute write, 2x for an hour, 0.1x
+for a hit.
 
 ### How a call is priced
 

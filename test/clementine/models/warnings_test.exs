@@ -34,12 +34,12 @@ defmodule Clementine.Models.WarningsTest do
 
   describe "for_model/2" do
     test "a deprecated model warns, naming the vendor's date and replacement" do
-      assert [%Warnings{kind: :deprecated, model: "gpt-5", replacement: "gpt-5.6-sol"} = warning] =
+      assert [%Warnings{kind: :deprecated, model: "gpt-5", replacement: "gpt-6.2-sol"} = warning] =
                Warnings.for_model(Models.get!("gpt-5"), ~D[2026-11-02])
 
       assert warning.message ==
                "gpt-5 is deprecated: OpenAI shuts it down on 2026-12-11; its replacement is " <>
-                 "gpt-5.6-sol"
+                 "gpt-6.2-sol"
     end
 
     test "a shutdown date warns from the day it is reached" do
@@ -76,18 +76,18 @@ defmodule Clementine.Models.WarningsTest do
 
   describe "registry/1" do
     test "warns for each vendor whose shipped sheets were read more than 120 days ago" do
-      assert Warnings.registry_reads() == %{anthropic: ~D[2026-11-01], openai: ~D[2026-11-01]}
+      assert Warnings.registry_reads() == %{anthropic: ~D[2026-12-06], openai: ~D[2026-12-06]}
 
-      assert Warnings.registry(~D[2027-03-01]) == []
+      assert Warnings.registry(~D[2027-04-05]) == []
 
       assert [
-               %Warnings{kind: :stale_registry, vendor: :anthropic, date: ~D[2026-11-01]} =
+               %Warnings{kind: :stale_registry, vendor: :anthropic, date: ~D[2026-12-06]} =
                  anthropic,
                %Warnings{kind: :stale_registry, vendor: :openai}
-             ] = Warnings.registry(~D[2027-03-02])
+             ] = Warnings.registry(~D[2027-04-06])
 
       assert anthropic.message =~
-               "Clementine's Anthropic model sheets were last read on 2026-11-01, more than " <>
+               "Clementine's Anthropic model sheets were last read on 2026-12-06, more than " <>
                  "120 days ago"
 
       assert anthropic.message =~ "mix clementine.models --check"

@@ -16,7 +16,7 @@ defmodule Clementine.Models.CheckTest do
   - Anthropic: `claude-sonnet-6` is an id the sheets lack;
     `claude-sonnet-5` is deprecated (2026-11-15) and retires 2027-02-15;
     `claude-haiku-5-5` takes `between_tools` and caps output at 64,000.
-  - OpenAI: `gpt-6.2-sol` is new since the sheets were read;
+  - OpenAI: `gpt-6.3-sol` is new since the sheets were read;
     `gpt-6.1-terra` has a shutdown date and `gpt-5.4-nano` a later one;
     `text-embedding-3-large` (older) and an organization's fine-tune
     are ids the sheets lack that are not findings.
@@ -275,7 +275,7 @@ defmodule Clementine.Models.CheckTest do
       assert %{vendor: :openai, status: :checked, listed: 7} = result = Check.check(:openai)
       assert_received {:authorization, ["Bearer sk-openai-recorded"]}
 
-      assert [%{id: "gpt-6.2-sol", kind: :unknown, api: %{created: ~D[2026-11-18]}}] =
+      assert [%{id: "gpt-6.3-sol", kind: :unknown, api: %{created: ~D[2026-12-10]}}] =
                Enum.filter(result.findings, &(&1.kind == :unknown))
 
       assert by_model(result.findings, "gpt-6.1-terra") == [{:shutdown_date, nil, ~D[2027-10-26]}]
@@ -328,10 +328,10 @@ defmodule Clementine.Models.CheckTest do
 
     Application.put_env(:clementine, :models, %{"gpt-6.1-sol" => [read: ~D[2026-12-31]]})
 
-    new = %{"id" => "gpt-6.2-sol", "created" => 1_794_960_000, "owned_by" => "openai"}
-    assert DateTime.to_date(DateTime.from_unix!(new["created"])) == ~D[2026-11-18]
+    new = %{"id" => "gpt-6.3-sol", "created" => 1_796_860_800, "owned_by" => "openai"}
+    assert DateTime.to_date(DateTime.from_unix!(new["created"])) == ~D[2026-12-10]
 
-    assert %{findings: [%{id: "gpt-6.2-sol", kind: :unknown}], unshipped: []} =
+    assert %{findings: [%{id: "gpt-6.3-sol", kind: :unknown}], unshipped: []} =
              Check.compare(:openai, [new])
   end
 

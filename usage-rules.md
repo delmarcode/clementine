@@ -220,7 +220,7 @@ end
   written: a message that arrived during a turn goes after its reply.
 - Trim with `Clementine.History.window(messages, max: n)`, never "the
   last n messages": a window that moves every turn voids the thinking
-  of Claude Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5, and Haiku 5.5
+  of Claude Fable and Mythos 5.1 and 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5
   and misses the prompt cache on every turn. Clementine drops thinking
   whose conversation changed, so an edit is never refused; it costs
   reasoning, and emits `[:clementine, :llm, :thinking_dropped]` (guide:
@@ -743,8 +743,8 @@ use Clementine.Agent, key: "grader", model: "claude-sonnet-5-5", instructions: "
   Keep an agent's instructions and tools stable within a thread.
 - A thread whose every turn emits `[:clementine, :llm, :thinking_dropped]`
   (`clementine_llm_thinking_dropped_total`) is replayed out of order.
-- For the text Claude Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5, and
-  Fable 5 write between tool calls, set
+- For the text Claude Fable and Mythos 5.1 and 5.2, Opus 5.5, Sonnet
+  5.5, and Fable 5 write between tool calls, set
   `thinking: :adaptive, display: :updates` on the agent (or
   `thinking: :between_tools` on Sonnet 5.5), render `:thinking_delta`
   events (a new `index` is a new update), and show non-empty thinking

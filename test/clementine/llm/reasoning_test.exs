@@ -43,7 +43,7 @@ defmodule Clementine.LLM.ReasoningTest do
 
     test "a model with no effort levels sends none" do
       assert anthropic("claude-haiku-4-5") == %{}
-      assert anthropic("claude-sonnet-4-5-20250929") == %{}
+      assert anthropic("claude-haiku-4-5-20251001") == %{}
     end
   end
 
