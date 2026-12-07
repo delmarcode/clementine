@@ -284,9 +284,13 @@ defmodule Clementine.Loop.LocalTest do
     test "a virtual jump does not slacken a child's max_duration belt" do
       # The child spawns after an hour-long virtual jump. Its 50ms
       # deadline is enforced by the rollout engine against wall time, so
-      # the boundary check after a 100ms first Gather must trip — a
-      # deadline minted off the virtual clock would sit an hour slack.
-      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+      # a boundary check trips within the first 100ms Gather — a deadline
+      # minted off the virtual clock would sit an hour slack, and the run
+      # would call the model until it ran out of iterations instead. A
+      # stub, not an expectation: on a loaded machine the first boundary
+      # can already be past the 50ms, before any model call, and that
+      # trips the same belt.
+      stub(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
         Process.sleep(100)
 
         [
