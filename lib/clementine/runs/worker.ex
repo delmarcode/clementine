@@ -297,7 +297,7 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     # live child at a time. Each one's steps are on its row
     # (Clementine.Runs.Lifecycle), so nothing in them runs again and
     # nothing is stored twice. Tag equality alone is no lineage: a loop
-    # may re-arm a tag for new work.
+    # may re-arm a tag for new work, so only the retry's own chain counts.
     defp continues(
            %Config{repo: repo},
            %AgentRun{parent_id: parent_id, input: %{"continue" => true}} = row
@@ -307,13 +307,26 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
         where: r.parent_id == ^parent_id and r.id != ^row.id,
         where: r.tag_kind == ^row.tag_kind and r.tag_id == ^row.tag_id,
         where: r.status in ^@ended,
-        order_by: [asc: r.inserted_at, asc: r.id]
+        order_by: [desc: r.inserted_at, desc: r.id]
       )
       |> repo.all()
+      |> lineage()
       |> Enum.flat_map(&Lifecycle.kept_steps/1)
     end
 
     defp continues(_config, %AgentRun{}), do: []
+
+    # The attempts a retry continues, oldest first, from the ended
+    # siblings newest first: back through those that continued, to the
+    # one that started fresh. Work the tag ran before that is not this
+    # retry's.
+    defp lineage(newest_first) do
+      {continued, rest} = Enum.split_while(newest_first, &continued?/1)
+      Enum.reverse(continued ++ Enum.take(rest, 1))
+    end
+
+    defp continued?(%AgentRun{input: %{"continue" => true}}), do: true
+    defp continued?(%AgentRun{}), do: false
 
     # A run resumed from a checkpoint continues from the messages the
     # checkpoint holds, history and prompt included, so its history is

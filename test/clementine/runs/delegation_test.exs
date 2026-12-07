@@ -879,8 +879,8 @@ defmodule Clementine.Runs.DelegationTest do
       assert %AgentRun{status: "completed", lease_epoch: 3} = Runs.get(parent_id)
     end
 
-    test "drained at its resume's checks, before the answers settle, requeues with them " <>
-           "settled: nothing interrupts it" do
+    test "drained at its resume's checks requeues with its park and answers as they " <>
+           "were: nothing interrupts it, and no child starts again" do
       parent_id = park!([ask("tu_1", "test_echo", "Say it.")])
       [echo] = children(parent_id)
       expect_turn(text_events("Said."))
@@ -893,15 +893,11 @@ defmodule Clementine.Runs.DelegationTest do
 
       assert %{
                status: :queued,
-               resume: %{payload: :elapsed},
-               suspension: %{checkpoint: %{pending: nil, messages: messages}}
+               resume: %{payload: {:delegated, %{"tu_1" => _said}}},
+               suspension: %{checkpoint: %{pending: %Pending.Delegation{}}}
              } = facts(parent_id)
 
-      assert %Clementine.LLM.Message.ToolResultMessage{
-               content: [%{tool_use_id: "tu_1", content: "Said."}]
-             } = List.last(messages)
-
-      # The next node continues from it: no child starts again.
+      # The next node resumes it the same way: no child starts again.
       expect_reply("Said it.")
       assert :ok = perform!(parent_id)
       assert_received {:read, [{"tu_1", "Said.", false}]}

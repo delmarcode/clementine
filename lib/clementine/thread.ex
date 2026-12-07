@@ -80,11 +80,18 @@ defmodule Clementine.Thread do
   would get the same answer again. A cancel asked the turn to stop; the
   next message's turn reads what it kept. A turn reaped after it had
   effects kept no steps, so a retry could repeat them. A turn is retried
-  at most once, whichever policy asked: a provider still failing after
-  the provider client's own retries and a minute's wait is an outage,
-  and the messages queued behind the turn wait while it does. Args
-  outside this contract end the loop `failed` in its first step, with
-  the reason in the run's error.
+  at most once, whichever policy asked: the messages queued behind it
+  wait while it does, and a provider still failing a minute later is an
+  outage the host surfaces. The provider client retries only 429, 529,
+  and transport errors itself, so a 500 or a mid-stream overload reaches
+  the thread at once and costs the minute. Under `"queue"` the retry
+  answers its message without the messages sent during the wait; they
+  get their own turns after it. Args outside this contract end the loop
+  `failed` in its first step, with the reason in the run's error.
+
+  The thread stores its policy when it starts, so a changed default
+  reaches only threads started after the deploy; a standing thread keeps
+  the one it started with.
 
   ## Messages
 

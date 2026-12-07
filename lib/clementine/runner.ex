@@ -210,7 +210,11 @@ defmodule Clementine.Runner do
         finish(lease, %{result | usage: Stamper.usage(stamper)}, recorder)
 
       {:drained, %Suspension.Request{} = checkpoint} ->
-        requeue(lease, checkpoint, stamper, recorder)
+        requeue(lease, [checkpoint: checkpoint, cursor: Stamper.cursor(stamper)], recorder)
+
+      # Drained at a resume's first checks: the park and its resume stand.
+      {:drained, :resume} ->
+        requeue(lease, [resume: :stored], recorder)
 
       {:drained, %Result.Interrupted{} = result} ->
         finish(lease, %{result | usage: Stamper.usage(stamper)}, recorder)
@@ -294,12 +298,8 @@ defmodule Clementine.Runner do
   # sanctioned runner-side interrupt.) The requeue carries the trace of
   # what this execution did, and the stamper's cursor, so the events the
   # continuation emits number on from this execution's.
-  defp requeue(lease, checkpoint, stamper, recorder) do
-    case Protocol.requeue(lease, :drain,
-           trace: Recorder.pending(recorder),
-           checkpoint: checkpoint,
-           cursor: Stamper.cursor(stamper)
-         ) do
+  defp requeue(lease, continuation, recorder) do
+    case Protocol.requeue(lease, :drain, [trace: Recorder.pending(recorder)] ++ continuation) do
       {:ok, facts} -> {:finished, facts}
       {:error, :lost_lease} -> {:discard, :lost_lease}
       {:error, reason} -> {:error, reason}

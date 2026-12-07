@@ -235,7 +235,9 @@ end
   see. A thread's retry is a second run of the same turn, which
   continues from the first one's steps and returns only its own, so the
   thread holds each step once: `[message, first run's messages, retry's
-  messages]`. Key a turn's messages by its message, not `run.id` (the
+  messages]`. `history/1` returns the same messages on every attempt:
+  the thread before the message, never the message or an earlier
+  attempt's steps. Key a turn's messages by its message, not `run.id` (the
   retry is a new run with the same metadata), with idempotency keys per
   run, so a retry's messages stay with their turn when another message
   arrived meanwhile. Never append `[input_message | messages]`: the
@@ -389,7 +391,9 @@ the message.
   a failed turn on a retryable error (an overloaded provider, an outage,
   a stalled stream), with or without effects, never a refusal, a cut,
   or `:empty`; an interrupted one only with `effects?: false` (the
-  reaper keeps no steps); never a cancel. At most once per turn.
+  reaper keeps no steps); never a cancel. At most once per turn. A
+  thread stores its policy at its start: a new default reaches only
+  threads started after the deploy.
   Bad args end the loop `failed` in its first step.
 - `send/3` appends the message, wakes the loop, and enqueues its step in
   one transaction. Inside the caller's transaction they commit with it

@@ -245,7 +245,8 @@ defmodule Clementine.Rollout do
           {:ok, Clementine.Result.Completed.t()}
           | {:suspend, Clementine.Suspension.Request.t()}
           | {:cancelled, Clementine.Result.Cancelled.t()}
-          | {:drained, Clementine.Suspension.Request.t() | Clementine.Result.Interrupted.t()}
+          | {:drained,
+             Clementine.Suspension.Request.t() | Clementine.Result.Interrupted.t() | :resume}
           | {:error, Clementine.Result.Failed.t()}
           | :lost_lease
 
@@ -652,7 +653,7 @@ defmodule Clementine.Rollout do
       end
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> stop(exec, unwound, resumed_cut(exec, pending, payload))
+      unwound -> stop_at_resume(exec, unwound, fn -> resumed_cut(exec, pending, payload) end)
     end
   end
 
@@ -671,7 +672,7 @@ defmodule Clementine.Rollout do
       settle_batch(exec, batch, settle_children(exec, batch, pending, outcomes))
     else
       {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> stop(exec, unwound, resumed_cut(exec, pending, payload))
+      unwound -> stop_at_resume(exec, unwound, fn -> resumed_cut(exec, pending, payload) end)
     end
   end
 
@@ -741,11 +742,25 @@ defmodule Clementine.Rollout do
           end
       end
     else
-      {:unwind, unwound} -> stop(exec, unwound, {batch, pending.completed_results, []})
-      {:error, %Clementine.Error{} = error} -> fail(exec, error)
-      unwound -> stop(exec, unwound, {batch, pending.completed_results, []})
+      {:unwind, unwound} ->
+        stop_at_resume(exec, unwound, fn -> {batch, pending.completed_results, []} end)
+
+      {:error, %Clementine.Error{} = error} ->
+        fail(exec, error)
+
+      unwound ->
+        stop_at_resume(exec, unwound, fn -> {batch, pending.completed_results, []} end)
     end
   end
+
+  # A drain before anything of a resume ran is no stop of the run: the
+  # park's suspension and its resume stay as they are, and the next claim
+  # resumes the same way (an approval stays approved). A cancel stops it,
+  # keeping what settled.
+  defp stop_at_resume(%Execution{} = exec, :drained, _cut),
+    do: conclude(exec, {:drained, :resume})
+
+  defp stop_at_resume(%Execution{} = exec, unwound, cut), do: stop(exec, unwound, cut.())
 
   # The checkpoint's last message must be the assistant turn whose calls
   # the delegation waits on, as for an approval: the batch is read back

@@ -1125,22 +1125,13 @@ defmodule Clementine.RolloutExecuteTest do
           completed: %{"tu_1" => %ToolResult{content: "deployed a", is_error: false}}
         )
 
-      # The run continues from the batch: the sibling's result kept, the
-      # gated call read as not run, so the model can ask again.
-      assert {:drained, %Suspension.Request{pending: nil, messages: messages}} =
+      # Nothing of the resume ran, so the park and its approval stand:
+      # the runner requeues the run to resume the same way.
+      assert {:drained, :resume} =
                Rollout.execute(
                  rollout(tools: [GatedDeploy], context: %{notify: self()}),
                  resume: {checkpoint, {:approved, %{}}}
                )
-
-      assert %ToolResultMessage{
-               content: [
-                 %Content.ToolResult{tool_use_id: "tu_1", content: "deployed a"},
-                 %Content.ToolResult{tool_use_id: "tu_2", is_error: true} = not_run
-               ]
-             } = List.last(messages)
-
-      assert not_run.content =~ "Not run"
 
       refute_received {:deployed, _args}
     end

@@ -191,12 +191,21 @@ defmodule Clementine.Loop.Local do
 
   defp continue_from(%Rollout{} = rollout, _child_args, _store, _child_ref), do: rollout
 
+  # Back through the siblings that continued, to the one that started
+  # fresh: work the tag ran before that is not this retry's.
   defp kept_before(store, child_ref) do
     Agent.get(store, fn state ->
       %{loop_ref: loop_ref, tag_key: tag_key} = Map.fetch!(state.children_meta, child_ref)
 
-      for {ref, %{loop_ref: ^loop_ref, tag_key: ^tag_key}} <- Enum.sort(state.children_meta),
-          ref != child_ref,
+      siblings =
+        for {ref, %{loop_ref: ^loop_ref, tag_key: ^tag_key} = meta} <-
+              Enum.sort(state.children_meta, :desc),
+            ref < child_ref,
+            do: {ref, meta}
+
+      {continued, rest} = Enum.split_while(siblings, fn {_ref, meta} -> meta.continue end)
+
+      for {ref, _meta} <- Enum.reverse(continued ++ Enum.take(rest, 1)),
           %kind{messages: messages} <- [Map.get(state.results, ref)],
           kind in [Result.Failed, Result.Cancelled, Result.Interrupted],
           message <- messages,
@@ -654,7 +663,8 @@ defmodule Clementine.Loop.Local do
         |> put_in([:children_meta, ref], %{
           loop_ref: loop_ref,
           tag: spec.tag,
-          tag_key: spec.tag_key
+          tag_key: spec.tag_key,
+          continue: Map.get(spec.child_args, "continue") == true
         })
         |> push_job({:child, ref, spec.tag, spec.child_args})
 

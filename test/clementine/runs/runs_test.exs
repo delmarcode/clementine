@@ -416,6 +416,40 @@ defmodule Clementine.RunsTest do
       assert %AgentRun{status: "completed", result: %{"output" => "Sent."}} = Runs.get(run.id)
     end
 
+    test "a drain at the resumed run's first checks keeps the approval: the next claim " <>
+           "runs the approved call" do
+      run = park!()
+      assert :ok = Runs.resume(run.id, {:approved, %{by: "alice"}})
+
+      # The node is draining as it claims the resumed run.
+      send(self(), {:clementine, :drain})
+      assert :ok = perform_job(Worker, %{"run_id" => run.id})
+
+      assert %AgentRun{
+               status: "queued",
+               suspension: %{"checkpoint" => %{"pending" => %{}}},
+               resume: %{"payload" => _approved}
+             } = Runs.get(run.id)
+
+      refute_received {:run_finished, _run, _result}
+
+      expect_turn(text_events("Sent."))
+      assert :ok = perform_job(Worker, %{"run_id" => run.id})
+
+      run_id = run.id
+
+      assert_received {:run_finished, %AgentRun{id: ^run_id},
+                       %Result.Completed{
+                         messages: [
+                           _call,
+                           %Clementine.LLM.Message.ToolResultMessage{
+                             content: [%{content: "Sent hello."}]
+                           },
+                           _answer
+                         ]
+                       }}
+    end
+
     test "a denial reaches the model with its message" do
       run = park!()
 

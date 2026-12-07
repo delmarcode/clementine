@@ -301,6 +301,10 @@ says so; a run that did nothing at all fails:
   stored thread is `[message, first run's messages, retry's messages]`,
   each step once, in the order the model saw them, which is what keeps
   its thinking and its prompt cache on every later turn.
+  `history/1` must return the same messages on every attempt: the
+  thread before the turn's message, never the message itself or what an
+  earlier attempt stored after it. The continuation sits inside an open
+  tool loop, so anything else sends steps twice or out of order.
   Key a turn's stored messages by its message (`metadata["message_id"]`),
   not by `run.id`, and give each run its own idempotency keys
   (`run.id` and the index): otherwise a retry's messages sort as

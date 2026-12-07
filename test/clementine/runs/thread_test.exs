@@ -807,41 +807,51 @@ defmodule Clementine.Runs.ThreadTest do
       next_turn!(loop, history)
     end
 
-    test "a loop's child under a re-armed tag starts fresh unless it says \"continue\": " <>
-           "the same tag is no lineage" do
+    test "a loop's child under a re-armed tag starts fresh unless it says \"continue\", " <>
+           "and a retry continues only its own work" do
       {:ok, loop} = Runs.start_loop(Rearm, %{}, subject: {"conversation", 45})
-      first = rearm!(loop, %{"agent" => "test_thread_assistant", "prompt" => "Send the reply."})
+
+      # Work A sends, then the provider fails it; its retry reads the send.
+      work_a = rearm!(loop, child("Send the reply."))
       claude_turn([{:tool_use, "toolu_1", "send_email", %{"body" => "Hi."}}], [])
       claude_turn([], api_errors: [500])
-      assert :ok = perform_job(Worker, %{"run_id" => first.id})
+      assert :ok = perform_job(Worker, %{"run_id" => work_a.id})
       assert_received {:sent, "Hi."}
-      assert %AgentRun{status: "failed", result: %{"messages" => [_, _, _]}} = Runs.get(first.id)
+      assert %AgentRun{status: "failed", result: %{"messages" => [_, _, _]}} = Runs.get(work_a.id)
       assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
 
-      # New work under the same tag reads none of it.
-      fresh = rearm!(loop, %{"agent" => "test_thread_assistant", "prompt" => "Something new."})
-      claude_turn_seen([{:text, "New."}])
-      assert :ok = perform_job(Worker, %{"run_id" => fresh.id})
-      assert_received {:request, [%UserMessage{content: "Something new."}]}
-      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
-
-      # A child that says it continues reads the steps the tag's earlier
-      # children kept.
-      child = %{
-        "agent" => "test_thread_assistant",
-        "prompt" => "Send the reply.",
-        "continue" => true
-      }
-
-      again = rearm!(loop, child)
+      retry_a = rearm!(loop, child("Send the reply.", continue: true))
       claude_turn_seen([{:text, "Sent before."}])
-      assert :ok = perform_job(Worker, %{"run_id" => again.id})
+      assert :ok = perform_job(Worker, %{"run_id" => retry_a.id})
       refute_received {:sent, _again}
 
       assert_received {:request,
                        [
                          %UserMessage{content: "Send the reply."},
                          %AssistantMessage{content: [%Content.ToolUse{id: "toolu_1"}]},
+                         %ToolResultMessage{},
+                         %AssistantMessage{content: []}
+                       ]}
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+      # New work under the same tag reads none of it.
+      work_b = rearm!(loop, child("Find order 7."))
+      claude_turn_seen([{:tool_use, "toolu_2", "look_up", %{}}])
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => work_b.id})
+      assert_received {:request, [%UserMessage{content: "Find order 7."}]}
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+      # B's retry continues B alone: its lookup, never A's send.
+      retry_b = rearm!(loop, child("Find order 7.", continue: true))
+      claude_turn_seen([{:text, "It shipped."}])
+      assert :ok = perform_job(Worker, %{"run_id" => retry_b.id})
+
+      assert_received {:request,
+                       [
+                         %UserMessage{content: "Find order 7."},
+                         %AssistantMessage{content: [%Content.ToolUse{id: "toolu_2"}]},
                          %ToolResultMessage{},
                          %AssistantMessage{content: []}
                        ]}
@@ -1083,6 +1093,11 @@ defmodule Clementine.Runs.ThreadTest do
     assert {:ok, %AgentRun{status: "queued"} = retry} = Runs.child(loop.id, {:turn, id})
     assert retry.id != first.id
     retry
+  end
+
+  defp child(prompt, opts \\ []) do
+    child = %{"agent" => "test_thread_assistant", "prompt" => prompt}
+    if opts[:continue], do: Map.put(child, "continue", true), else: child
   end
 
   # Has the Rearm loop run `child` under {:job, "1"}: its row, queued.

@@ -731,7 +731,10 @@ defmodule Clementine.Lifecycle.Protocol do
   the facts a park and its resume leave, so the next claim restores the
   checkpoint instead of starting from the prompt. Nothing that settled
   runs again, so the effect fence does not refuse it. `cursor:` is the
-  event stamper's position, as for `suspend/3`.
+  event stamper's position, as for `suspend/3`. `resume: :stored`, for
+  a resumed run drained before anything of its resume ran, leaves the
+  park's suspension and resume as they are, so the next claim resumes
+  the same way.
   """
   @spec requeue(Lease.t(), term()) ::
           {:ok, Facts.t()} | {:error, :effects_present | :lost_lease | term()}
@@ -787,6 +790,12 @@ defmodule Clementine.Lifecycle.Protocol do
   # would, and the resume that releases it at once.
   defp continuation(%Lease{} = lease, opts) do
     case Keyword.get(opts, :checkpoint) do
+      nil when lease.resume != nil ->
+        # `resume: :stored`: a drain before anything of the resume ran
+        # leaves the park's suspension and resume on the row, so the next
+        # claim resumes the same way, the fence notwithstanding.
+        if Keyword.get(opts, :resume) == :stored, do: %{}
+
       nil ->
         nil
 
