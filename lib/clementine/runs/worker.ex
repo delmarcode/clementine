@@ -149,7 +149,8 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
           executor_id: executor_id,
           events: if(courier, do: Courier, else: Clementine.Events.Null),
           ctx: %{run: row, courier: courier},
-          authorize_tool: authorize_tool
+          authorize_tool: authorize_tool,
+          drain_grace: config.drain_grace
         )
       after
         CancelRelay.unsubscribe(row.id)
@@ -292,12 +293,16 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     # A child its loop started to continue its tag's earlier children
     # (`"continue": true`, a thread's retry) goes on from the steps they
-    # kept, oldest first: the same ones at every claim, a resume's
-    # included, since an ended run never changes and the tag holds one
-    # live child at a time. Each one's steps are on its row
+    # kept, oldest first. Each one's steps are on its row
     # (Clementine.Runs.Lifecycle), so nothing in them runs again and
     # nothing is stored twice. Tag equality alone is no lineage: a loop
     # may re-arm a tag for new work, so only the retry's own chain counts.
+    # A resumed run's checkpoint holds them already, and counts them, as
+    # it holds its history.
+    defp continues(_config, %AgentRun{suspension: suspension, resume: resume})
+         when is_map(suspension) and is_map(resume),
+         do: []
+
     defp continues(
            %Config{repo: repo},
            %AgentRun{parent_id: parent_id, input: %{"continue" => true}} = row

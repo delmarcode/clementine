@@ -33,7 +33,7 @@ Clementine owns that table, the Oban worker, the reaper that ends a dead
 node's runs as `interrupted`, and the drain, which at shutdown requeues
 each run with a checkpoint of the steps it settled, so another node
 continues it without repeating any, and ends as `interrupted` only a run
-whose drain stopped an unsafe tool mid-call. The app keeps its
+whose unsafe tool outlived the shutdown's grace and was stopped mid-call. The app keeps its
 conversations in its own tables and answers a few questions in callbacks.
 There is no graph or chain DSL: what happens above a run is ordinary
 Elixir, or a durable loop (`Clementine.Loop`) when it must outlive a

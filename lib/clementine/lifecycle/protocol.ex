@@ -34,7 +34,17 @@ defmodule Clementine.Lifecycle.Protocol do
   #   particular caller. Shapes are documented in `Clementine.Telemetry`.
 
   alias Clementine.Lifecycle.{Facts, Transition}
-  alias Clementine.{Checkpoint, InterruptReason, Lease, Result, ResumeToken, Suspension, Usage}
+
+  alias Clementine.{
+    Checkpoint,
+    InterruptReason,
+    Lease,
+    Result,
+    ResumeToken,
+    Rollout,
+    Suspension,
+    Usage
+  }
 
   @terminal_write_attempts 3
   @terminal_write_backoff_ms 100
@@ -328,6 +338,7 @@ defmodule Clementine.Lifecycle.Protocol do
       messages: request.messages,
       pending: request.pending,
       skills: request.skills,
+      continued: request.continued,
       usage: request.usage,
       cursor: Keyword.get(opts, :cursor)
     }
@@ -365,7 +376,7 @@ defmodule Clementine.Lifecycle.Protocol do
   # The parked run's cancel flag won the write order just before the
   # suspend: it resolves as a direct cancel.
   defp cancel_parked(%Lease{} = lease, token, usage, %Facts{cancel: %{reason: reason}} = facts) do
-    result = Result.cancelled(reason, usage)
+    result = with_kept(Result.cancelled(reason, usage), facts)
 
     transition = %Transition{
       op: :cancel_request,
@@ -495,7 +506,10 @@ defmodule Clementine.Lifecycle.Protocol do
   reaches the terminal it was already committing); an unowned
   `queued`/`waiting` run resolves directly as terminal `cancelled` with the
   projection firing (`{:ok, :finished}`). Racing movement re-routes between
-  the flavors.
+  the flavors. A direct cancel's `Result.Cancelled` carries the steps the
+  run's checkpoint shows settled, when it has one (a drain's requeue, a
+  park, a resume not yet claimed), as `interrupt/5`'s does for an unowned
+  run.
 
   A run `waiting` on children it started (`{:external, {:delegation, ids}}`
   with `ids` not empty, `Clementine.Delegation`) is not unowned: its
@@ -555,7 +569,7 @@ defmodule Clementine.Lifecycle.Protocol do
           end
 
         facts.status in [:queued, :waiting] ->
-          result = Result.cancelled(reason, facts.usage || %Usage{})
+          result = with_kept(Result.cancelled(reason, facts.usage || %Usage{}), facts)
 
           # The row records why, as a flagged run's does: a cancelled run
           # always carries its cancel.
@@ -592,6 +606,21 @@ defmodule Clementine.Lifecycle.Protocol do
       end
     end
   end
+
+  # An end no execution writes (a queued or parked run's cancel, the wait
+  # ceiling's interrupt) keeps what the run's checkpoint shows it settled:
+  # the checkpoint is where its next claim would go on from, so every step
+  # in it happened (Clementine.Rollout.kept/2). A running run's checkpoint
+  # is behind what its execution did, and that died with it; a run that
+  # never parked or drained settled nothing.
+  defp with_kept(result, %Facts{status: status, suspension: %Suspension{} = suspension} = facts)
+       when status in [:queued, :waiting] do
+    payload = if facts.resume, do: facts.resume.payload
+    {input, messages} = Rollout.kept(suspension.checkpoint, payload)
+    %{result | input_message: input, messages: messages}
+  end
+
+  defp with_kept(result, %Facts{}), do: result
 
   defp delegating?(%Facts{
          status: :waiting,
@@ -667,7 +696,9 @@ defmodule Clementine.Lifecycle.Protocol do
   Reaper- and admin-facing terminal transition to `interrupted`, guarded by
   the exact facts the caller observed and carrying `Result.Interrupted` so
   the projection fires for reaped runs exactly as for finished ones (usage
-  is the heartbeat-piggybacked approximation). A concurrent live finish
+  is the heartbeat-piggybacked approximation). A queued or waiting run's
+  carries the steps its checkpoint shows settled (the wait ceiling's,
+  say); a running run's carries none, since they died with its process. A concurrent live finish
   wins the CAS and that is correct — exactly one terminal writer per run.
 
   Terminal facts are refused outright: the exact-pair CAS would happily
@@ -684,7 +715,7 @@ defmodule Clementine.Lifecycle.Protocol do
     if Facts.terminal?(facts) do
       {:error, :already_terminal}
     else
-      result = Result.interrupted(reason, facts.usage || %Usage{})
+      result = with_kept(Result.interrupted(reason, facts.usage || %Usage{}), facts)
 
       transition = %Transition{
         op: :interrupt,

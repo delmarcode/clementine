@@ -733,11 +733,15 @@ use Clementine.Agent, key: "grader", model: "claude-sonnet-5-5", instructions: "
   the next turn repeats what the tools did, and store a retry's after
   them: it continued from them and returns only its own steps.
 - A cancelled or interrupted run keeps its settled steps the same way
-  (`messages`); store them too. The reaper's interrupt has none, nor
-  has a cancel or a wait ceiling that ends a run parked on an approval.
-- A drain does not end a run that can go on: it is requeued with a
-  checkpoint of what it settled and continues on the next node. Only a
-  drain that killed a call that may have acted ends it `interrupted`.
+  (`messages`); store them too. A cancel or a wait ceiling that ends a
+  queued or parked run keeps what its checkpoint shows settled (a send
+  before an approval park; the parked call reads "Not run"). Only the
+  reaper's interrupt of a dead node's run has none.
+- A drain does not end a run that can go on: a tool call that may act
+  runs out within Oban's `shutdown_grace_period` (less a few seconds
+  for the end's write), and the run is requeued with a checkpoint of
+  what it settled and continues on the next node. Only a call that
+  outlives that grace is killed, and its run ends `interrupted`.
 - A thread retries a turn that failed on a retryable error by
   continuing it from its kept steps, so an email sent before the
   provider failed goes once and the customer is still answered. It

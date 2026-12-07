@@ -137,10 +137,11 @@ defmodule Clementine.Result do
     that may act run out (`Clementine.ToolRunner`'s kill policy), so the
     batch it lands in is kept: a `retry: :safe` call it killed, and a
     call that never started, each read as an error result saying so,
-    since neither acted. `messages` is `[]` when no step settled, and
-    for a run its control plane cancelled with no runner holding it (a
-    queued run, or one parked waiting). `input_message` is the run's
-    prompt, as on `Failed`. A thread never retries a cancelled turn: the
+    since neither acted. A run its control plane cancelled with no
+    runner holding it (queued after a drain, or parked waiting) keeps
+    what its checkpoint shows settled, the batch a park waits on closed
+    the same way. `messages` is `[]` when no step settled.
+    `input_message` is the run's prompt, as on `Failed`. A thread never retries a cancelled turn: the
     cancel asked it to stop.
     """
     defstruct reason: nil, input_message: nil, messages: [], usage: %Clementine.Usage{}
@@ -160,20 +161,21 @@ defmodule Clementine.Result do
     A drain does not end a run whose settled steps show every call it
     made: the runner requeues it to continue from them on a live node
     (a checkpoint, as a park stores one), so it repeats nothing and
-    still answers. A drain interrupts a run only when it killed a call
-    that may have acted (a tool not declared `retry: :safe`, stopped
-    while it ran), whose outcome is unknown. The reaper interrupts a
-    dead node's run whatever it did.
+    still answers. A drain lets a call that may have acted (a tool not
+    declared `retry: :safe`) run out within its grace, and interrupts
+    the run only when it killed one still running, whose outcome is
+    unknown. The reaper interrupts a dead node's run whatever it did.
 
     `messages` are the steps the run settled, as on
     `Clementine.Result.Failed`: on a drain, every batch before the one it
     cut, closed by an assistant message of no content. The killed call
     is not in them, since nothing says what it did; the run's trace
-    records it with `"killed" => true` (`Clementine.Trace`). The reaper's
-    interrupt carries `[]`: the steps lived in the process that died, and
-    so does the wait ceiling's, which ends a parked run no execution
-    holds. `input_message` is the run's prompt, as on `Failed`, and nil
-    on the reaper's.
+    records it with `"killed" => true` (`Clementine.Trace`). The wait
+    ceiling's, which ends a parked run no execution holds, keeps what
+    its checkpoint shows settled, as a cancel of it does. The reaper's
+    interrupt of a running run carries `[]`: the steps lived in the
+    process that died. `input_message` is the run's prompt, as on
+    `Failed`, and nil on the reaper's.
 
     `effects?` is the run's effect fence, as on `Clementine.Result.Failed`.
     A drain's interrupt always has it set. `Clementine.Thread` retries

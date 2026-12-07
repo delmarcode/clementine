@@ -121,6 +121,30 @@ defmodule Clementine.CheckpointTest do
     assert {:ok, %Checkpoint{version: 2, skills: []}} = Checkpoint.decode(data)
   end
 
+  test "version 3 counts the steps earlier attempts kept, and only a count above zero needs it" do
+    fresh = %Checkpoint{rollout_id: "r1"}
+
+    assert Checkpoint.version_for(%{fresh | continued: 3}) == 3
+    assert Checkpoint.version_for(%{fresh | continued: 3, skills: ["records"]}) == 3
+    assert Checkpoint.version_for(%{fresh | continued: 0}) == 1
+
+    checkpoint = %{full_checkpoint() | continued: 2}
+    encoded = Checkpoint.encode(checkpoint)
+    assert encoded["version"] == 3
+    assert encoded["continued"] == 2
+
+    assert {:ok, decoded} = encoded |> Jason.encode!() |> Jason.decode!() |> Checkpoint.decode()
+    assert decoded == %{checkpoint | version: 3}
+
+    # Versions before 3 had no continuations: a key one carries is not read.
+    v2 = Map.put(Checkpoint.encode(full_checkpoint()), "continued", 2)
+    assert {:ok, %Checkpoint{version: 2, continued: 0}} = Checkpoint.decode(v2)
+    refute Map.has_key?(Checkpoint.encode(full_checkpoint()), "continued")
+
+    assert {:error, %Error{code: :incompatible_checkpoint}} =
+             Checkpoint.decode(%{encoded | "continued" => -1})
+  end
+
   test "unknown versions fail cleanly as incompatible_checkpoint" do
     data = %{Checkpoint.encode(full_checkpoint()) | "version" => 999}
 

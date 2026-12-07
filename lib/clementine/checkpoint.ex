@@ -35,6 +35,15 @@ defmodule Clementine.Checkpoint do
   `policy`), which version-1 code would resume without knowing why it
   waited.
 
+  Version 3 adds `continued`: how many of the messages after the input
+  are the steps earlier attempts kept, which a continuing run (a
+  thread's retry, `Clementine.Rollout.new/1`'s `:continues`) carries
+  ahead of its own. Its own steps begin after them, so its result holds
+  only those, and so does an end written from the checkpoint with no
+  execution (`Clementine.Rollout.kept/2`). Only a checkpoint with
+  `continued` above zero is written as version 3: code before it would
+  count the earlier attempts' steps as the run's own.
+
   Checkpoint-on-suspend (this epic) and checkpoint-every-iteration (the
   future tool-call ledger) are the same mechanism at different cadences;
   nothing here assumes suspension.
@@ -43,8 +52,8 @@ defmodule Clementine.Checkpoint do
   alias Clementine.LLM.Message
   alias Clementine.{Error, Pending, Usage}
 
-  @version 2
-  @versions [1, 2]
+  @version 3
+  @versions [1, 2, 3]
 
   @enforce_keys [:rollout_id]
   defstruct version: 1,
@@ -53,6 +62,7 @@ defmodule Clementine.Checkpoint do
             messages: [],
             pending: nil,
             skills: [],
+            continued: 0,
             usage: %Usage{},
             cursor: nil
 
@@ -64,6 +74,7 @@ defmodule Clementine.Checkpoint do
           messages: [Message.message()],
           pending: Pending.t() | nil,
           skills: [String.t()],
+          continued: non_neg_integer(),
           usage: Usage.t(),
           cursor: cursor()
         }
@@ -83,9 +94,10 @@ defmodule Clementine.Checkpoint do
   @spec version_for(t()) :: pos_integer()
   def version_for(%__MODULE__{} = checkpoint), do: max(checkpoint.version, needs(checkpoint))
 
-  # The version the content needs: loaded skills, a pending delegation,
-  # and a pending approval the tool policy asked for arrived with version
-  # 2.
+  # The version the content needs: steps earlier attempts kept arrived
+  # with version 3; loaded skills, a pending delegation, and a pending
+  # approval the tool policy asked for with version 2.
+  defp needs(%__MODULE__{continued: continued}) when continued > 0, do: 3
   defp needs(%__MODULE__{skills: [_ | _]}), do: 2
   defp needs(%__MODULE__{pending: %Pending.Delegation{}}), do: 2
 
@@ -117,10 +129,16 @@ defmodule Clementine.Checkpoint do
       "cursor" => encode_cursor(checkpoint.cursor)
     }
     |> put_skills(version, checkpoint.skills)
+    |> put_continued(version, checkpoint.continued)
   end
 
   defp put_skills(envelope, 1, _skills), do: envelope
   defp put_skills(envelope, _version, skills), do: Map.put(envelope, "skills", skills)
+
+  defp put_continued(envelope, version, continued) when version >= 3,
+    do: Map.put(envelope, "continued", continued)
+
+  defp put_continued(envelope, _version, _continued), do: envelope
 
   @doc """
   Decodes `encode/1` output (possibly after a JSON round trip).
@@ -138,6 +156,7 @@ defmodule Clementine.Checkpoint do
       messages: data |> Map.get("messages", []) |> Enum.map(&Message.from_map/1),
       pending: decode_pending(Map.get(data, "pending")),
       skills: decode_skills(version, data),
+      continued: decode_continued(version, data),
       usage: Usage.from_map(Map.get(data, "usage")),
       cursor: decode_cursor(Map.get(data, "cursor"))
     }
@@ -188,6 +207,16 @@ defmodule Clementine.Checkpoint do
 
       other ->
         raise ArgumentError, "malformed skills: #{inspect(other)}"
+    end
+  end
+
+  # Versions 1 and 2 predate continuations.
+  defp decode_continued(version, _data) when version < 3, do: 0
+
+  defp decode_continued(_version, data) do
+    case Map.get(data, "continued", 0) do
+      n when is_integer(n) and n >= 0 -> n
+      other -> raise ArgumentError, "malformed continued: #{inspect(other)}"
     end
   end
 

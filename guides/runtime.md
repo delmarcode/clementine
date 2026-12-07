@@ -272,12 +272,13 @@ says so; a run that did nothing at all fails:
   may act run out, so the batch it lands in is kept, a `retry: :safe`
   call it killed and a call that never started reading as error
   results that say so. Store them in `run_finished/2` like a failed
-  turn's: whatever ended the turn, store `result.messages`. The
-  reaper's interrupt carries `[]`: the steps lived in the process that
-  died (its trace keeps what its fidelity allows). So do a cancel and
-  a wait ceiling that end a run parked on an approval, which no
-  execution holds: the checkpoint has the steps, and handing them over
-  is planned with the reaper's (OPS-312).
+  turn's: whatever ended the turn, store `result.messages`. A cancel
+  or a wait ceiling that ends a run no execution holds (queued after a
+  drain, or parked on an approval) hands over what its checkpoint shows
+  settled: the batch a park waits on keeps the calls that ran before
+  it, the parked call reading "Not run: ...". The reaper's interrupt
+  of a dead node's run carries `[]`: the steps lived in the process
+  that died (its trace keeps what its fidelity allows).
 - Keep the user's message that drew a refusal in the thread too: it is
   what the user said, and two user messages in a row are valid on
   every provider.
@@ -931,12 +932,15 @@ a sweep, a burst that outgrows the queue, the reaper, and the drain.
 - **Drain.** At shutdown, each run is requeued for the next node with a
   checkpoint of the steps it settled, as a park stores one, and the
   next claim continues from it: no step runs twice, so a run that has
-  acted continues too, and its turn still answers. Only a run whose
-  drain killed a call that may have acted (a tool not `retry: :safe`,
-  stopped while it ran, its outcome unknown) finishes `interrupted`,
+  acted continues too, and its turn still answers. A drain that lands
+  while tools run kills the `retry: :safe` ones at once and lets the
+  others run out, for Oban's `shutdown_grace_period` less three
+  seconds for the end's write, so an email being sent finishes and
+  the run continues from it. Only a run whose call outlived that grace
+  (killed while it ran, its outcome unknown) finishes `interrupted`,
   with the steps before that batch; its trace records the killed call.
   Give runs time with Oban's `shutdown_grace_period`, and keep the
-  platform's termination grace above it, so fewer drains land mid-call.
+  platform's termination grace above it.
 - **Retries.** None (`max_attempts: 1`): a failed or interrupted run may
   already have acted. The reaper interrupts; only the drain requeues,
   from what the run settled. A loop's retry (a thread's) is a new run

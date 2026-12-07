@@ -516,6 +516,64 @@ defmodule Clementine.ToolRunnerTest do
       refute_received {:unsafe_done, _}
     end
 
+    test "under a grace, a drain kills safe calls at once and lets the others run out" do
+      runner = self()
+
+      spawn(fn ->
+        Process.sleep(30)
+        send(runner, {:clementine, :drain})
+      end)
+
+      calls = [
+        %{id: "call_1", name: "unsafe_slow", input: %{"delay_ms" => 150}},
+        %{id: "call_2", name: "slow", input: %{"delay_ms" => 150}},
+        %{id: "call_3", name: "safe_push", input: %{}}
+      ]
+
+      # safe_push pushes a cancel too: the batch it ends with is still the
+      # whole one, the unsafe call's effect settled.
+      assert {:cancelled, :mid_batch_stop, settled} =
+               ToolRunner.run_batch(@batch_tools, calls, %{push_to: self(), notify: self()},
+                 drain_grace: 5_000
+               )
+
+      assert_received {:unsafe_done, 150}
+
+      assert [
+               {"call_1", {:ok, %ToolResult{}}, ran_ms},
+               {"call_2", {:ok, %ToolResult{}}, _},
+               {"call_3", :killed, _}
+             ] = settled
+
+      assert ran_ms >= 150
+
+      calls = [
+        %{id: "call_1", name: "unsafe_slow", input: %{"delay_ms" => 150}},
+        %{id: "call_2", name: "safe_echo", input: %{"message" => "read"}}
+      ]
+
+      tools = @batch_tools ++ [Clementine.Test.Tools.SafeEcho]
+      send(self(), {:clementine, :drain})
+
+      assert {:drained, [{"call_1", {:ok, %ToolResult{}}, _}, {"call_2", _read_or_killed, _}]} =
+               ToolRunner.run_batch(tools, calls, %{notify: self()}, drain_grace: 5_000)
+
+      assert_received {:unsafe_done, 150}
+      refute_received {_timer, :drain_grace, _ref}
+    end
+
+    test "a drain's grace that runs out kills what still runs" do
+      send(self(), {:clementine, :drain})
+      calls = [%{id: "call_1", name: "unsafe_slow", input: %{"delay_ms" => 5_000}}]
+      started = System.monotonic_time(:millisecond)
+
+      assert {:drained, [{"call_1", :killed, _}]} =
+               ToolRunner.run_batch(@batch_tools, calls, %{notify: self()}, drain_grace: 50)
+
+      assert System.monotonic_time(:millisecond) - started < 2_000
+      refute_received {:unsafe_done, _}
+    end
+
     test "a call that answers as a drain lands settles with its answer" do
       calls = [%{id: "call_1", name: "unsafe_answer", input: %{"signal" => "drain"}}]
 

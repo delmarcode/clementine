@@ -135,6 +135,44 @@ defmodule Clementine.Runs.ThreadTest do
     def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
   end
 
+  defmodule DrainingSend do
+    @moduledoc false
+    # Meli's email reply, sent as the deploy drains the node: it tells
+    # the run's process (the test's, which performs the job) to drain,
+    # then sends.
+    use Clementine.Tool,
+      name: "draining_send",
+      description: "Sends the reply.",
+      parameters: [body: [type: :string, required: true, description: "The reply."]]
+
+    @impl true
+    def run(%{body: body}, _context) do
+      send(:clementine_runs_test, {:clementine, :drain})
+      Process.sleep(20)
+      send(:clementine_runs_test, {:sent, body})
+      {:ok, "sent"}
+    end
+  end
+
+  defmodule Operator do
+    @moduledoc false
+    # A turn agent that sends, sends while the node drains, and deploys
+    # with approval, its history the turn's metadata "history".
+    use Clementine.Agent,
+      key: "test_thread_operator",
+      turn: true,
+      model: "claude-sonnet-5-5",
+      instructions: "Help the customer.",
+      tools: [
+        Clementine.Runs.ThreadTest.SendEmail,
+        Clementine.Runs.ThreadTest.DrainingSend,
+        Clementine.Test.Tools.GatedDeploy
+      ]
+
+    @impl true
+    def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
+  end
+
   defmodule Rearm do
     @moduledoc false
     # A controller that runs whatever child a message names, under the
@@ -902,6 +940,210 @@ defmodule Clementine.Runs.ThreadTest do
       history = host_history("Where is my order?", [failed, completed])
       assert ["send_email", "look_up"] = Enum.map(tool_uses(history), & &1.name)
       next_turn!(loop, history)
+    end
+  end
+
+  describe "a stopped turn no execution holds" do
+    @describetag runtime: false
+
+    setup do
+      start_supervised!(
+        {Clementine,
+         repo: TestRepo,
+         agents: [Mailer, Assistant, Operator, Thread],
+         host: Clementine.RunsCase.Host}
+      )
+
+      :ok
+    end
+
+    test "a stop drops a turn waiting on its retry: no retry starts, and the thread is " <>
+           "idle; the waiting list never shows the stop" do
+      loop = retrying_thread(56, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"]["phase"] == "retry_wait"
+
+      # Nothing runs to cancel.
+      assert {:error, :no_child} = Runs.child(loop.id, {:turn, "m1"})
+      assert {:ok, :appended} = Runs.send(loop.id, %{"stop" => "m1"})
+      assert {:ok, []} = Thread.waiting(loop.id)
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+
+      # The retry's timer was cancelled, and a late fire starts nothing.
+      assert [] = all_enqueued(worker: TimerWorker, args: %{"run_id" => loop.id})
+      assert Runs.turns(loop.id) |> Enum.map(&{&1.tag_id, &1.status}) == [{"m1", "failed"}]
+    end
+
+    test "a drained turn cancelled while it waits for a node keeps the send: the host stores " <>
+           "it, and the next turn replays it" do
+      loop = retrying_thread(51)
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+
+      claude_turn(
+        [{:thinking, "Reply."}, {:tool_use, "toolu_1", "echo", %{"message" => "Shipped."}}],
+        []
+      )
+
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+        [{:text_delta, "I re"}, {:signal, {:clementine, :drain}}]
+      end)
+
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert %AgentRun{status: "queued", effects: true, suspension: %{}} = Runs.get(turn.id)
+
+      # The user stops it before a node picks it up.
+      assert {:ok, :finished} = Runs.cancel(turn.id)
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id, status: "cancelled"},
+                       %Result.Cancelled{} = cancelled}
+
+      assert %UserMessage{content: "Reply to the customer."} = cancelled.input_message
+
+      assert [
+               %AssistantMessage{content: [%Content.Thinking{}, %Content.ToolUse{id: "toolu_1"}]},
+               %ToolResultMessage{content: [%Content.ToolResult{content: "Echo: Shipped."}]},
+               %AssistantMessage{content: []}
+             ] = cancelled.messages
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      next_turn!(loop, host_history("Reply to the customer.", [cancelled]))
+    end
+
+    test "a drained retry cancelled while it waits hands over only its own steps" do
+      loop = retrying_thread(52, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+
+      claude_turn(
+        [{:thinking, "Reply."}, {:tool_use, "toolu_1", "send_email", %{"body" => "Shipped."}}],
+        []
+      )
+
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:run_finished, %AgentRun{}, %Result.Failed{} = failed}
+
+      retry = retry!(loop, "m1", turn)
+      claude_turn([{:thinking, "Check."}, {:tool_use, "toolu_2", "look_up", %{}}], [])
+
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+        [{:text_delta, "It sh"}, {:signal, {:clementine, :drain}}]
+      end)
+
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      assert %AgentRun{status: "queued", suspension: %{}} = Runs.get(retry.id)
+
+      assert {:ok, :finished} = Runs.cancel(retry.id)
+      retry_id = retry.id
+      assert_received {:run_finished, %AgentRun{id: ^retry_id}, %Result.Cancelled{} = cancelled}
+
+      # The send is the failed attempt's, which the host stored already.
+      assert [
+               %AssistantMessage{content: [_, %Content.ToolUse{id: "toolu_2"}]},
+               %ToolResultMessage{},
+               %AssistantMessage{content: []}
+             ] = cancelled.messages
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      history = host_history("Where is my order?", [failed, cancelled])
+      assert ["send_email", "look_up"] = Enum.map(tool_uses(history), & &1.name)
+      next_turn!(loop, history)
+    end
+
+    test "a drain during the send lets it finish: the turn continues, with one send, and " <>
+           "answers" do
+      loop = retrying_thread(53, "test_thread_operator")
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+
+      claude_turn(
+        [
+          {:thinking, "Reply."},
+          {:tool_use, "toolu_1", "draining_send", %{"body" => "Shipped."}}
+        ],
+        []
+      )
+
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:sent, "Shipped."}
+
+      # Not an end: the send finished inside the drain's grace, so the
+      # turn is queued again, holding it.
+      assert %AgentRun{status: "queued", effects: true, suspension: %{}} = Runs.get(turn.id)
+      refute_received {:run_finished, %AgentRun{}, _result}
+
+      claude_turn([{:text, "I replied."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      refute_received {:sent, _again}
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Completed{output: "I replied."} = completed}
+
+      assert [
+               %AssistantMessage{content: [_, %Content.ToolUse{id: "toolu_1"}]},
+               %ToolResultMessage{content: [%Content.ToolResult{content: "sent"}]},
+               %AssistantMessage{}
+             ] = completed.messages
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      next_turn!(loop, host_history("Reply to the customer.", [completed]))
+    end
+
+    test "a send before an approval park survives a cancel of the parked turn, and the wait " <>
+           "ceiling" do
+      for {conversation, stop} <- [{54, :cancel}, {55, :ceiling}] do
+        loop = retrying_thread(conversation, "test_thread_operator")
+        turn = start_turn(loop, "m1", "Reply, then deploy.")
+
+        claude_turn(
+          [
+            {:thinking, "Both."},
+            {:tool_use, "toolu_1", "send_email", %{"body" => "Shipped."}},
+            {:tool_use, "toolu_2", "gated_deploy", %{"env" => "prod"}}
+          ],
+          []
+        )
+
+        assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+        assert_received {:sent, "Shipped."}
+        assert %AgentRun{status: "waiting"} = Runs.get(turn.id)
+
+        case stop do
+          :cancel ->
+            assert {:ok, :finished} = Runs.cancel(turn.id)
+
+          :ceiling ->
+            reason = Clementine.InterruptReason.new(:suspension_expired)
+            facts = Clementine.Runs.Lifecycle.fetch(turn.id, nil) |> elem(1)
+            assert {:ok, _} = Protocol.interrupt(Clementine.Runs.Lifecycle, facts, reason, nil)
+        end
+
+        turn_id = turn.id
+        assert_received {:run_finished, %AgentRun{id: ^turn_id}, result}
+
+        assert [
+                 %AssistantMessage{content: [_, %Content.ToolUse{}, %Content.ToolUse{}]},
+                 %ToolResultMessage{
+                   content: [
+                     %Content.ToolResult{tool_use_id: "toolu_1", content: "sent"},
+                     %Content.ToolResult{
+                       tool_use_id: "toolu_2",
+                       content: "Not run: the run stopped before this call started.",
+                       is_error: true
+                     }
+                   ]
+                 },
+                 %AssistantMessage{content: []}
+               ] = result.messages
+
+        assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+        next_turn!(loop, host_history("Reply, then deploy.", [result]))
+      end
     end
   end
 

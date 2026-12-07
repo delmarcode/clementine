@@ -112,12 +112,19 @@ defmodule Clementine.ToolRunner do
     duration_ms}` for a call that reached a result (before the cancel,
     after it, or a timeout), and `{id, :killed, duration_ms}` for one
     killed before it answered, whose effect is unknown.
-  - `{:clementine, :lease_lost, _}` / `{:clementine, :drain}` — a
-    superseded or draining executor must unwind *now*: every task still
-    running is killed and `:lost_lease` / `{:drained, settled}` returns
-    immediately. A drained run is still its executor's to end, so
-    `settled` accounts for every call as for a cancel; a superseded
-    executor writes nothing, so a lost lease keeps none.
+  - `{:clementine, :drain}` — the node is shutting down. `retry: :safe`
+    tools are killed at once, as for a cancel, and the others run out,
+    for at most `:drain_grace` milliseconds from the drain: a call that
+    may have acted and finished is a settled effect the run can continue
+    from, where a killed one is an unknown. Calls still running when the
+    grace runs out are killed. Returns `{:drained, settled}` once every
+    call is accounted for, as for a cancel; a cancel that also arrived
+    returns `{:cancelled, reason, settled}` instead, unless the grace ran
+    out. With no grace (the default) every call still running is killed
+    at once.
+  - `{:clementine, :lease_lost, _}` — a superseded executor must unwind
+    *now*: every task still running is killed and `:lost_lease` returns
+    immediately. It writes nothing, so it keeps nothing.
 
   A call that answers in the instant its kill lands (a timeout, a cancel,
   or a drain processed while its reply already waits in the mailbox)
@@ -128,7 +135,9 @@ defmodule Clementine.ToolRunner do
   pairs, in call order, each with the milliseconds from its spawn to its
   result as a third element (`{id, result, duration_ms}`). All calls run
   concurrently (no `:max_concurrency`); each task's timeout counts from
-  spawn. Takes `execute/4`'s `:timeout` and `:metadata`.
+  spawn. Takes `execute/4`'s `:timeout` and `:metadata`, and
+  `:drain_grace` (milliseconds, default `0`): how long a drain lets the
+  calls not declared `retry: :safe` run.
   """
   @spec run_batch([module()], [map()], map(), keyword()) ::
           {:ok, [{String.t(), term(), non_neg_integer()}]}
@@ -139,6 +148,7 @@ defmodule Clementine.ToolRunner do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     task_supervisor = Keyword.get(opts, :task_supervisor, Clementine.TaskSupervisor)
     metadata = Keyword.get(opts, :metadata, %{})
+    drain_grace = Keyword.get(opts, :drain_grace, 0)
 
     entries =
       Enum.map(tool_calls, fn call ->
@@ -164,14 +174,19 @@ defmodule Clementine.ToolRunner do
       context: context,
       metadata: metadata,
       timeout: timeout,
-      cancelled: nil
+      drain_grace: drain_grace,
+      cancelled: nil,
+      drained: nil
     })
   end
 
   defp await_batch(%{awaiting: awaiting} = state) when map_size(awaiting) == 0 do
-    case state.cancelled do
-      nil -> {:ok, Enum.map(state.entries, fn e -> {e.call.id, e.result, e.duration_ms} end)}
-      reason -> {:cancelled, reason, settled(state.entries)}
+    drop_drain_timer(state.drained)
+
+    cond do
+      state.cancelled != nil -> {:cancelled, state.cancelled, settled(state.entries)}
+      state.drained != nil -> {:drained, settled(state.entries)}
+      true -> {:ok, Enum.map(state.entries, fn e -> {e.call.id, e.result, e.duration_ms} end)}
     end
   end
 
@@ -202,6 +217,12 @@ defmodule Clementine.ToolRunner do
         :lost_lease
 
       {:clementine, :drain} ->
+        state |> drain() |> await_batch()
+
+      # The drain's grace ran out: what still runs is killed, and its
+      # effect is unknown.
+      {__MODULE__, :drain_grace, ref}
+      when is_tuple(state.drained) and ref == elem(state.drained, 0) ->
         state = kill_awaiting(state, fn _entry -> true end)
         {:drained, settled(state.entries)}
 
@@ -214,6 +235,33 @@ defmodule Clementine.ToolRunner do
   end
 
   defp entry(state, ref), do: Enum.at(state.entries, Map.fetch!(state.awaiting, ref))
+
+  # The first drain kills the calls that declared themselves effect-free
+  # and starts the grace the others run out in; with none, it kills them
+  # all. A drain already under way changes nothing.
+  defp drain(%{drained: nil, drain_grace: grace} = state) when grace > 0 do
+    ref = make_ref()
+    timer = Process.send_after(self(), {__MODULE__, :drain_grace, ref}, grace)
+    %{kill_awaiting(state, fn entry -> entry.killable? end) | drained: {ref, timer}}
+  end
+
+  defp drain(%{drained: nil} = state),
+    do: %{kill_awaiting(state, fn _entry -> true end) | drained: {make_ref(), nil}}
+
+  defp drain(state), do: state
+
+  # A grace the batch outlived must not land in the caller's mailbox later.
+  defp drop_drain_timer({ref, timer}) when timer != nil do
+    Process.cancel_timer(timer)
+
+    receive do
+      {__MODULE__, :drain_grace, ^ref} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drop_drain_timer(_none), do: :ok
 
   defp settled(entries) do
     for %{result: result} = e <- entries, result != nil, do: {e.call.id, result, e.duration_ms}

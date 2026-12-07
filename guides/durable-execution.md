@@ -551,7 +551,11 @@ survives the deploy: the worker's `{:finished, %{status: :queued}}` arm
 re-enqueues it), or **finish as `interrupted(:drain)`**, with the steps
 before the batch, when the drain killed a call that may have acted, whose
 outcome is unknown: an immediate, labeled outcome instead of a
-two-minute reaped mystery.
+two-minute reaped mystery. A drain kills `retry: :safe` calls at once
+and lets the others run out for `Runner.execute/2`'s `:drain_grace`
+milliseconds (default `0`): pass your Oban `shutdown_grace_period` less
+the time the end takes to write, as `Clementine.Runs` does, and a call
+that finishes in it is a settled step the run continues from.
 
 Delivery is host wiring, and a `Registry` plus one shutdown-ordered
 GenServer is all it takes:

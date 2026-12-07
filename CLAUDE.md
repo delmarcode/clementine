@@ -94,7 +94,7 @@ priv/templates/                    # What the generators write into a host app
 
 `Clementine.Rollout.execute/2` is the only model–tool cycle. It returns
 a closed set the runner maps (`{:ok, Completed} | {:suspend, req} |
-{:cancelled, %Cancelled{}} | {:drained, checkpoint | %Interrupted{}} |
+{:cancelled, %Cancelled{}} | {:drained, checkpoint | %Interrupted{} | :resume} |
 {:error, %Failed{}} | :lost_lease`),
 and every caller reaches it through `Clementine.Runner.execute/2`:
 

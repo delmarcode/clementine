@@ -86,6 +86,11 @@ defmodule Clementine.Runner do
     rollout asks about each call to a tool declared
     `approval: {:policy, term}` (see `Clementine.Rollout.execute/2`);
     omitted, such a tool gates like `approval: :required`
+  - `:drain_grace` - milliseconds a drain lets the tool calls that may
+    act run out before it kills them (`Clementine.Rollout.execute/2`).
+    Keep it inside the window the host's shutdown gives the run (Oban's
+    `shutdown_grace_period`, less the time the end takes to write):
+    `Clementine.Runs` does. Defaults to `0`, which kills them at once
   - `:rollout_execute` - the rollout engine, defaulting to
     `&Clementine.Rollout.execute/2`. A seam for deterministic tests of
     runner branches the real engine cannot yet produce on demand; not host
@@ -131,7 +136,8 @@ defmodule Clementine.Runner do
             cancel?: fn -> Protocol.cancellation(lease) end,
             mark_effects: fn -> Protocol.mark_effects(lease) end,
             authorize_tool: Keyword.get(opts, :authorize_tool),
-            deadline: lease.deadline
+            deadline: lease.deadline,
+            drain_grace: Keyword.get(opts, :drain_grace, 0)
           )
         rescue
           e -> {:error, Error.from_exception(:error, e, __STACKTRACE__)}
