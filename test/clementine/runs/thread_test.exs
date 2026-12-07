@@ -895,6 +895,41 @@ defmodule Clementine.Runs.ThreadTest do
                        ]}
     end
 
+    test "a send whose row an older version ended keeps no steps: the retry fails " <>
+           ":continuation_unavailable, sends nothing, and the thread moves on" do
+      loop = retrying_thread(45, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+
+      claude_turn(
+        [{:thinking, "Reply."}, {:tool_use, "toolu_1", "send_email", %{"body" => "Shipped."}}],
+        []
+      )
+
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:sent, "Shipped."}
+
+      # An old node ended it, mid-deploy: it stores no kept steps.
+      TestRepo.update_all(from(r in AgentRun, where: r.id == ^turn.id), set: [result: nil])
+
+      # No model call: continuing without the send would send it again.
+      retry = retry!(loop, "m1", turn)
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      refute_received {:sent, _again}
+      retry_id = retry.id
+
+      assert_received {:run_finished, %AgentRun{id: ^retry_id, status: "failed"},
+                       %Result.Failed{
+                         error: %Error{code: :continuation_unavailable, retryable?: false},
+                         input_message: %UserMessage{content: "Where is my order?"},
+                         messages: []
+                       }}
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+      assert Runs.turns(loop.id) |> Enum.map(& &1.status) == ["failed", "failed"]
+    end
+
     test "a retry the deploy drains continues again from its checkpoint, and its result " <>
            "still holds only its own steps" do
       loop = retrying_thread(44, "test_thread_assistant")

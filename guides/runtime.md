@@ -939,13 +939,23 @@ a sweep, a burst that outgrows the queue, the reaper, and the drain.
   the run continues from it. Only a run whose call outlived that grace
   (killed while it ran, its outcome unknown) finishes `interrupted`,
   with the steps before that batch; its trace records the killed call.
-  Give runs time with Oban's `shutdown_grace_period`, and keep the
-  platform's termination grace above it.
+  With a `shutdown_grace_period` of three seconds or less there is no
+  grace, and a drain kills those calls at once. Give runs time with
+  Oban's `shutdown_grace_period`, and keep the platform's termination
+  grace above it, plus the time the endpoint takes to stop.
 - **Retries.** None (`max_attempts: 1`): a failed or interrupted run may
   already have acted. The reaper interrupts; only the drain requeues,
   from what the run settled. A loop's retry (a thread's) is a new run
   under the same tag, started with `"continue": true`, which continues
-  from the steps the runs before it kept.
+  from the steps the runs before it kept. When one of those runs had
+  effects and its row holds no steps (the reaper ended it, or a version
+  before continuations did), the retry fails `:continuation_unavailable`
+  without running, rather than repeat them.
+- **Deploying continuations.** Roll out the version that brings them
+  with the agents queue drained: a node on an older version ignores a
+  retry's `"continue": true` and runs it from its prompt, which can
+  repeat a send. A retry of a run an older node ended fails
+  `:continuation_unavailable` (above).
 
 ## Moving from a copied runtime
 

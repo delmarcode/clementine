@@ -125,6 +125,9 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
             {:ok, run, authorize_tool} ->
               execute_built(config, row, run, authorize_tool, executor_id)
 
+            {:fail, %Clementine.Error{} = error} ->
+              fail_unrunnable(row, error, executor_id)
+
             {:error, reason} ->
               cancel_unstartable(row, reason)
           end
@@ -192,7 +195,8 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
              resolve(config.host, :resolve_subject, row.subject_type, row.subject_id),
            {:ok, actor} <- resolve(config.host, :resolve_actor, row.actor_type, row.actor_id),
            row = %{row | subject: subject, actor: actor},
-           {:ok, history} <- history(module, row) do
+           {:ok, history} <- history(module, row),
+           {:ok, continues} <- continues(config, row) do
         agent = Clementine.Agent.declared!(module, module.agent(row))
 
         rollout =
@@ -200,7 +204,7 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
             agent: agent,
             input: prompt,
             messages: history,
-            continues: continues(config, row),
+            continues: continues,
             context:
               Map.merge(tool_context!(module, agent), %{
                 run_id: row.id,
@@ -299,27 +303,50 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     # may re-arm a tag for new work, so only the retry's own chain counts.
     # A resumed run's checkpoint holds them already, and counts them, as
     # it holds its history.
+    #
+    # An attempt that had effects and whose row holds no steps (one a
+    # version before continuations ended, mid-deploy, or one the reaper
+    # ended) cannot be continued without repeating them: the retry fails
+    # instead, and is not retried.
     defp continues(_config, %AgentRun{suspension: suspension, resume: resume})
          when is_map(suspension) and is_map(resume),
-         do: []
+         do: {:ok, []}
 
     defp continues(
            %Config{repo: repo},
            %AgentRun{parent_id: parent_id, input: %{"continue" => true}} = row
          )
          when is_binary(parent_id) do
-      from(r in AgentRun,
-        where: r.parent_id == ^parent_id and r.id != ^row.id,
-        where: r.tag_kind == ^row.tag_kind and r.tag_id == ^row.tag_id,
-        where: r.status in ^@ended,
-        order_by: [desc: r.inserted_at, desc: r.id]
-      )
-      |> repo.all()
-      |> lineage()
-      |> Enum.flat_map(&Lifecycle.kept_steps/1)
+      attempts =
+        from(r in AgentRun,
+          where: r.parent_id == ^parent_id and r.id != ^row.id,
+          where: r.tag_kind == ^row.tag_kind and r.tag_id == ^row.tag_id,
+          where: r.status in ^@ended,
+          order_by: [desc: r.inserted_at, desc: r.id]
+        )
+        |> repo.all()
+        |> lineage()
+
+      case Enum.find(attempts, &(&1.effects == true and Lifecycle.kept_steps(&1) == [])) do
+        nil -> {:ok, Enum.flat_map(attempts, &Lifecycle.kept_steps/1)}
+        attempt -> {:fail, continuation_unavailable(row, attempt)}
+      end
     end
 
-    defp continues(_config, %AgentRun{}), do: []
+    defp continues(_config, %AgentRun{}), do: {:ok, []}
+
+    defp continuation_unavailable(%AgentRun{} = row, %AgentRun{} = attempt) do
+      %Clementine.Error{
+        kind: :runtime,
+        code: :continuation_unavailable,
+        message:
+          "run #{row.id} continues attempt #{attempt.id}, which had effects but whose " <>
+            "row holds none of the steps it kept (it ended on a version before " <>
+            "continuations, or was reaped): continuing would repeat its effects, so " <>
+            "this attempt does not run",
+        retryable?: false
+      }
+    end
 
     # The attempts a retry continues, oldest first, from the ended
     # siblings newest first: back through those that continued, to the
@@ -370,6 +397,31 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     defp default_limits(%Clementine.Agent{defaults: defaults}) do
       if Keyword.has_key?(defaults, :max_duration), do: [], else: [max_duration: @max_duration]
+    end
+
+    # A run that must not execute ends failed, with its prompt and no
+    # steps, as a run whose rollout failed before anything ran: claimed,
+    # so the end is this execution's write, and the projection tells the
+    # host and the loop.
+    defp fail_unrunnable(%AgentRun{} = row, error, executor_id) do
+      with {:ok, lease} <-
+             Protocol.claim(Lifecycle, row.id,
+               executor: executor_id,
+               ctx: %{run: row, courier: nil},
+               agent_key: row.agent_key
+             ) do
+        result = %Clementine.Result.Failed{
+          error: error,
+          input_message: UserMessage.new(row.input["prompt"])
+        }
+
+        case Protocol.finish(lease, result) do
+          {:ok, facts} -> {:finished, facts}
+          {:error, reason} -> {:discard, reason}
+        end
+      else
+        {:error, reason} -> {:discard, reason}
+      end
     end
 
     defp cancel_unstartable(%AgentRun{} = row, reason) do

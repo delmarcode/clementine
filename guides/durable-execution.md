@@ -555,7 +555,10 @@ two-minute reaped mystery. A drain kills `retry: :safe` calls at once
 and lets the others run out for `Runner.execute/2`'s `:drain_grace`
 milliseconds (default `0`): pass your Oban `shutdown_grace_period` less
 the time the end takes to write, as `Clementine.Runs` does, and a call
-that finishes in it is a settled step the run continues from.
+that finishes in it is a settled step the run continues from. One gap:
+a drain during an approved call closes the rest of its batch, so a
+second gated call in it reads "Not run" and its approval is never
+asked; the model sees that and may ask for the call again.
 
 Delivery is host wiring, and a `Registry` plus one shutdown-ordered
 GenServer is all it takes:

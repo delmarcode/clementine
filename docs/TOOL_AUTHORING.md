@@ -122,8 +122,10 @@ The declaration has two consequences:
   immediately; non-`:safe` tools run out their own timeout, because
   killing an effectful tool mid-flight creates unknowable external state.
   A **drain** at shutdown does the same within the shutdown's grace
-  (Oban's `shutdown_grace_period`, less a few seconds), and kills a
-  non-`:safe` tool only when it outlives that.
+  (Oban's `shutdown_grace_period`, less three seconds), and kills a
+  non-`:safe` tool only when it outlives that. With a
+  `shutdown_grace_period` of three seconds or less there is no grace,
+  and a drain kills it at once.
 
 **`approval: :never | :required | {:policy, term}`** (default `:never`).
 `:required` parks the run for a human decision before each call executes

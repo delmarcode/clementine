@@ -741,7 +741,13 @@ use Clementine.Agent, key: "grader", model: "claude-sonnet-5-5", instructions: "
   runs out within Oban's `shutdown_grace_period` (less a few seconds
   for the end's write), and the run is requeued with a checkpoint of
   what it settled and continues on the next node. Only a call that
-  outlives that grace is killed, and its run ends `interrupted`.
+  outlives that grace is killed, and its run ends `interrupted`. A
+  grace of three seconds or less leaves none.
+- A retry of an attempt that had effects but whose row holds no kept
+  steps (an older version ended it, or the reaper) fails
+  `:continuation_unavailable` without running. Deploy the version that
+  brings continuations with the agents queue drained: an older node
+  ignores `"continue"`.
 - A thread retries a turn that failed on a retryable error by
   continuing it from its kept steps, so an email sent before the
   provider failed goes once and the customer is still answered. It
