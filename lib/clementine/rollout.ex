@@ -1268,14 +1268,15 @@ defmodule Clementine.Rollout do
         # A final turn that wrote no text completes "empty" when the run
         # called tools (an agent whose answer is its tool calls is done;
         # a chat shows that the assistant did not reply), and fails
-        # :empty when it did nothing at all.
+        # :empty when it did nothing at all. A continued attempt's calls
+        # count: they are the turn's, though not this execution's result.
         case final_output(exec, turn, response) do
           {:ok, output} ->
             cond do
               not (is_binary(output) and String.trim(output) == "") ->
                 complete(exec, messages, output, response.stop_reason)
 
-              Enum.any?(messages, &called_tools?/1) ->
+              Enum.any?(turn_steps(exec), &called_tools?/1) ->
                 complete(exec, messages, "", "empty")
 
               true ->
@@ -1304,6 +1305,12 @@ defmodule Clementine.Rollout do
 
   defp called_tools?(%AssistantMessage{} = message), do: AssistantMessage.has_tool_use?(message)
   defp called_tools?(_message), do: false
+
+  # Everything after the input: the steps earlier attempts kept, then
+  # this execution's. Only history and the input are user messages.
+  defp turn_steps(%Execution{messages: messages}) do
+    messages |> Enum.reverse() |> Enum.take_while(&(not match?(%UserMessage{}, &1)))
+  end
 
   # The paused turn keeps its binding: the continuation answered a request
   # that ended with the turn itself, and the joined turn replays after

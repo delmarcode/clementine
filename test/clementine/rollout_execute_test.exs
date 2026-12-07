@@ -237,6 +237,40 @@ defmodule Clementine.RolloutExecuteTest do
       # rides separately in input_message.
       assert [%AssistantMessage{}, %ToolResultMessage{}, %AssistantMessage{}] = result.messages
     end
+
+    test "a continuation goes on after the kept steps, and returns only its own" do
+      kept = kept_send()
+      test = self()
+
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, messages, _tools, _opts ->
+        send(test, {:request, messages})
+        text_events("Sent it.")
+      end)
+
+      rollout = %{rollout(tools: [Echo], input: "reply") | continues: kept}
+      assert {:ok, %Result.Completed{output: "Sent it."} = result} = Rollout.execute(rollout)
+      assert_received {:request, [%UserMessage{content: "reply"} | ^kept]}
+      assert [%AssistantMessage{}] = result.messages
+    end
+
+    test "a continuation whose final turn is empty completes: the kept steps called tools" do
+      expect_stream([{:message_delta, %{"stop_reason" => "end_turn"}, %{"output_tokens" => 1}}])
+      rollout = %{rollout(tools: [Echo], input: "reply") | continues: kept_send()}
+
+      assert {:ok, %Result.Completed{output: "", stop_reason: "empty", messages: [empty]}} =
+               Rollout.execute(rollout)
+
+      assert empty.content == []
+    end
+  end
+
+  # What an attempt that sent, then failed at the provider, kept.
+  defp kept_send do
+    [
+      %AssistantMessage{content: [Content.tool_use("tu_1", "echo", %{"message" => "hi"})]},
+      %ToolResultMessage{content: [Content.tool_result("tu_1", "Echo: hi", false)]},
+      AssistantMessage.new([])
+    ]
   end
 
   describe "limits" do
