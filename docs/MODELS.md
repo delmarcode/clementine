@@ -126,7 +126,14 @@ the facts. Shipped today, read 2026-12-06:
 | Vendor | Active | Deprecated | Retired |
 |---|---|---|---|
 | Anthropic | `claude-fable-5-2`, `claude-mythos-5-2`, `claude-fable-5-1`, `claude-mythos-5-1`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`, `claude-mythos-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5` (and `-20251001`) | `claude-mythos-preview` (no date set), `claude-opus-4-5` (and `-20251101`), retiring 2027-01-22 | `claude-sonnet-4-5` (and `-20250929`, retired 2026-11-30), `claude-opus-4-1-20250805`, `claude-opus-4-20250514`, `claude-sonnet-4-20250514`, and every older id the deprecations page lists (Claude 3.x, 2.x, 1.x, Instant), each naming its replacement |
-| OpenAI | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro` (does not stream, so no agent runs it), `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro` (shut down 2026-12-11), `gpt-4.1`, `gpt-4.1-mini` (2027-01-14), `gpt-5.1`, `gpt-5.4-nano` (2027-04-01) | `o4-mini`, `gpt-4.1-nano` (shut down 2026-10-23) |
+| OpenAI | `gpt-6.2-astra`, `gpt-6.2-sol` (see below), `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.5-pro` (does not stream, so no agent runs it), `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro` (shut down 2026-12-11), `gpt-4.1`, `gpt-4.1-mini` (2027-01-14), `gpt-5.1`, `gpt-5.4-nano` (2027-04-01) | `o4-mini`, `gpt-4.1-nano` (shut down 2026-10-23) |
+
+Don't move an agent to GPT-6.2 Astra or Sol until OPS-307 lands. From
+GPT-6.2, OpenAI appends top-level `instructions` after `input` and bills
+them uncached even on a cache hit, and Clementine's OpenAI client sends
+an agent's system prompt as `instructions`. `mix clementine.models`
+shows `gpt-6.2-sol` as the newest Sol, and nothing in its row says
+this.
 
 The read side:
 

@@ -363,7 +363,6 @@ defmodule Clementine.LLM.PricingTest do
                  "claude-opus-4-1-20250805",
                  "claude-opus-4-20250514",
                  "claude-sonnet-4-20250514",
-                 "claude-3-5-haiku-20241022",
                  "o4-mini",
                  "gpt-4.1-nano"
                ])

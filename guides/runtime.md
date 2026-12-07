@@ -435,9 +435,12 @@ than the one the model saw.
 
 GPT-6.2 Astra and Sol's sheets say `binding: :prefix` too: from GPT-6.2,
 OpenAI's Responses API drops a reasoning item when anything before it
-changed, and never refuses the request. Clementine's OpenAI client
-neither checks nor reports that yet (OPS-307); what follows is what the
-Claude clients do.
+changed, and never refuses the request. Clementine's OpenAI client sends
+no earlier reasoning back, so today nothing is dropped and nothing is
+reported. GPT-6.2 also appends top-level `instructions` after `input`,
+billed uncached even on a cache hit, and Clementine sends an agent's
+system prompt as `instructions`: don't move an agent to GPT-6.2 until
+OPS-307 lands. What follows is what the Claude clients do.
 
 What Clementine does about it, without any option:
 

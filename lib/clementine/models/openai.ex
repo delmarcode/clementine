@@ -75,6 +75,9 @@ defmodule Clementine.Models.OpenAI do
   def sheets do
     [
       [
+        # GPT-6.2 appends top-level `instructions` after `input`, billed
+        # uncached, and Clementine's OpenAI client sends the system prompt
+        # there until OPS-307: docs/MODELS.md says not to move an agent yet.
         id: "gpt-6.2-astra",
         line: :astra,
         display_name: "GPT-6.2 Astra",
@@ -421,7 +424,10 @@ defmodule Clementine.Models.OpenAI do
   end
 
   # GPT-6.2 refuses an effort of `none`, and OpenAI publishes no default
-  # (its guide says to start at `medium`). From GPT-6.2 on, the Responses
+  # (its guide says to start at `medium`). The models index lists `low`
+  # through `max` on both cards; the model pages and the reasoning guide
+  # say only that `none` is refused, so `xhigh` and `max` rest on that
+  # index and on GPT-6's levels. From GPT-6.2 on, the Responses
   # API drops a reasoning item when anything before it changed
   # (`prefix_mismatch` in `input_transformations`, the reasoning guide):
   # it binds its reasoning to the prefix, and drops rather than refuses.

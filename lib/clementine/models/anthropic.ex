@@ -131,8 +131,7 @@ defmodule Clementine.Models.Anthropic do
     "claude-sonnet-4-5" => {3, 15, 0.30, 3.75, 6},
     "claude-opus-4-1-20250805" => {15, 75, 1.50, 18.75, 30},
     "claude-opus-4-20250514" => {15, 75, 1.50, 18.75, 30},
-    "claude-sonnet-4-20250514" => {3, 15, 0.30, 3.75, 6},
-    "claude-3-5-haiku-20241022" => {0.80, 4, 0.08, 1, 1.60}
+    "claude-sonnet-4-20250514" => {3, 15, 0.30, 3.75, 6}
   }
 
   @retired_1 ["claude-1.0", "claude-1.1", "claude-1.2", "claude-1.3"] ++
