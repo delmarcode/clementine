@@ -45,8 +45,8 @@ defmodule Clementine.LLM.ProviderStreamTest do
               {:llm_exception,
                %{
                  kind: :error,
-                 exception: %RuntimeError{},
-                 message: "stream failed"
+                 exception: RuntimeError,
+                 message: "raised RuntimeError"
                }}}
            ] = Enum.to_list(stream)
   end
@@ -179,7 +179,8 @@ defmodule Clementine.LLM.ProviderStreamTest do
 
     assert [{:error, {:llm_exception, %{message: message}} = reason}] = Enum.to_list(stream)
     Clementine.Test.CredentialLeak.refute_leak(reason)
-    assert message =~ "expected a map"
+    # Named by its module only: the message would quote the chunk.
+    assert message == "raised BadMapError"
   end
 
   test "a request that raises quoting the credential is scrubbed before its message" do

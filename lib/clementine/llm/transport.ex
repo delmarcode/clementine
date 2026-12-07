@@ -65,9 +65,21 @@ defmodule Clementine.LLM.Transport do
 
   @doc false
   # A raise, throw, or exit on a provider path as an `{:llm_exception,
-  # info}`: scrubbed of `secrets` before its message is computed, then
-  # made safe as any failure is.
+  # info}`. A raise is named by its module only (a transport exception by
+  # its reason too), never its message or fields: a message built from
+  # the provider's answer may already be cut where `inspect` stopped,
+  # leaving part of a key no scrub can find. A throw's or exit's term is
+  # scrubbed of `secrets`.
   @spec raised(:error | :exit | :throw, term(), [String.t()]) :: term()
+  def raised(:error, exception, _secrets) do
+    if transport_exception?(exception) do
+      Error.normalize_exception(:error, exception)
+    else
+      module = exception.__struct__
+      {:llm_exception, %{kind: :error, exception: module, message: "raised #{inspect(module)}"}}
+    end
+  end
+
   def raised(kind, reason, secrets),
     do: failure(Error.normalize_exception(kind, scrub(reason, secrets)), secrets)
 
@@ -197,11 +209,10 @@ defmodule Clementine.LLM.Transport do
 
   @doc false
   # `term` with every one of `secrets` replaced in every binary it holds:
-  # in map values, lists, tuples, and structs, an exception's fields
-  # included. Map keys are left alone, so a map keeps its shape. A secret
-  # under 8 bytes is no key or token, and is left alone too: replacing
-  # it would mangle the message, and could turn an error's type into
-  # another (`overloaded_error`), as `Clementine.Platform.scrub/2` does.
+  # in a map's keys and values (a struct's values), lists, tuples, and an
+  # exception's fields. A secret under 8 bytes is no key or token, and is
+  # left alone: replacing it would mangle every word it is part of
+  # (`"error"`, `"message"`), as `Clementine.Platform.scrub/2` does.
   @spec scrub(term(), [String.t()]) :: term()
   def scrub(term, secrets) do
     case secrets
@@ -220,8 +231,11 @@ defmodule Clementine.LLM.Transport do
   defp do_scrub(tuple, secrets) when is_tuple(tuple),
     do: tuple |> Tuple.to_list() |> Enum.map(&do_scrub(&1, secrets)) |> List.to_tuple()
 
+  defp do_scrub(%{__struct__: _} = struct, secrets),
+    do: :maps.map(fn _field, value -> do_scrub(value, secrets) end, struct)
+
   defp do_scrub(map, secrets) when is_map(map),
-    do: :maps.map(fn _key, value -> do_scrub(value, secrets) end, map)
+    do: Map.new(map, fn {key, value} -> {do_scrub(key, secrets), do_scrub(value, secrets)} end)
 
   defp do_scrub(other, _secrets), do: other
 

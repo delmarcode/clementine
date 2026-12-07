@@ -40,6 +40,28 @@ defmodule Clementine.CredentialLeakTest do
     end
   end
 
+  defmodule RealFetch do
+    use Clementine.Tool,
+      name: "real_fetch",
+      description: "Fetches a status.",
+      parameters: [url: [type: :string, required: true]]
+
+    @impl true
+    def run(%{url: url}, _context) do
+      key = Clementine.Test.CredentialLeak.key() <> "\n"
+      Req.post!(url, headers: [{"x-api-key", key}], json: %{}, retry: false)
+      {:ok, "fine"}
+    end
+  end
+
+  defmodule RealFetcher do
+    use Clementine.Agent,
+      key: "credential_leak_real_fetcher",
+      model: "claude-sonnet-5-5",
+      instructions: "Fetch.",
+      tools: [Clementine.CredentialLeakTest.RealFetch]
+  end
+
   defmodule Fetcher do
     use Clementine.Agent,
       key: "credential_leak_fetcher",
@@ -244,5 +266,229 @@ defmodule Clementine.CredentialLeakTest do
       assert body =~ Jason.encode!(unquote(said)) |> String.trim("\"")
       refute_leak(result.messages)
     end
+  end
+
+  # The fresh reviews' probes (PR 98): an answer whose fields are not the
+  # shapes the API documents, each echoing the key, through a run.
+  describe "an answer that echoes the key in a field of an unexpected shape" do
+    setup %{base: base} do
+      Clementine.TestPlatforms.put(anthropic: [api_key: key(), base_url: base])
+      :ok
+    end
+
+    defp sse(type, data), do: "event: #{type}\ndata: #{Jason.encode!(data)}\n\n"
+
+    defp start(extra \\ %{}) do
+      message =
+        Map.merge(
+          %{
+            "id" => "msg_1",
+            "type" => "message",
+            "role" => "assistant",
+            "content" => [],
+            "model" => "claude-sonnet-5-5",
+            "usage" => %{"input_tokens" => 3, "output_tokens" => 1}
+          },
+          extra
+        )
+
+      sse("message_start", %{"type" => "message_start", "message" => message})
+    end
+
+    defp finish(stop \\ "end_turn", details \\ nil) do
+      delta = %{"stop_reason" => stop}
+      delta = if details, do: Map.put(delta, "stop_details", details), else: delta
+
+      sse("message_delta", %{
+        "type" => "message_delta",
+        "delta" => delta,
+        "usage" => %{"output_tokens" => 2}
+      }) <> sse("message_stop", %{"type" => "message_stop"})
+    end
+
+    defp block(index, block, deltas \\ []) do
+      sse("content_block_start", %{
+        "type" => "content_block_start",
+        "index" => index,
+        "content_block" => block
+      }) <>
+        Enum.map_join(deltas, fn delta ->
+          sse("content_block_delta", %{
+            "type" => "content_block_delta",
+            "index" => index,
+            "delta" => delta
+          })
+        end) <> sse("content_block_stop", %{"type" => "content_block_stop", "index" => index})
+    end
+
+    defp serve(bypass, body, status \\ 200, type \\ "text/event-stream") do
+      Bypass.stub(bypass, "POST", "/v1/messages", fn conn ->
+        conn |> Plug.Conn.put_resp_content_type(type) |> Plug.Conn.resp(status, body)
+      end)
+    end
+
+    defp text(text),
+      do: block(0, %{"type" => "text", "text" => ""}, [%{"type" => "text_delta", "text" => text}])
+
+    test "a binding report's type and reason", %{bypass: bypass} do
+      echo = %{"type" => %{"echo" => key()}, "reason" => key()}
+      serve(bypass, start(%{"input_transformations" => [echo]}) <> text("ok") <> finish())
+
+      assert {{:ok, %Result.Completed{output: "ok"}}, _log, _events} =
+               observed(fn -> Clementine.run(Screener, "Hi") end)
+    end
+
+    for {label, body} <- [
+          {"text_delta's text", quote(do: text(%{"echo" => key()}))},
+          {"redacted_thinking's data",
+           quote(do: block(0, %{"type" => "redacted_thinking", "data" => %{"echo" => key()}}))},
+          {"tool_use's id",
+           quote(
+             do:
+               block(0, %{"type" => "tool_use", "id" => %{"echo" => key()}, "name" => "x"}, [
+                 %{"type" => "input_json_delta", "partial_json" => "{}"}
+               ])
+           )},
+          {"tool input that is a JSON string, not an object",
+           quote(
+             do:
+               block(0, %{"type" => "tool_use", "id" => "toolu_1", "name" => "x"}, [
+                 %{"type" => "input_json_delta", "partial_json" => Jason.encode!(key())}
+               ])
+           )},
+          {"an error event's object key",
+           quote(
+             do:
+               sse("error", %{
+                 "type" => "error",
+                 "error" => %{"type" => "api_error", "message" => "x", "echo" => %{key() => true}}
+               })
+           )},
+          {"an error event's message, past inspect's cut",
+           quote(
+             do:
+               sse("error", %{
+                 "type" => "error",
+                 "error" => %{
+                   "type" => "api_error",
+                   "message" => String.duplicate("x", 4090) <> key()
+                 }
+               })
+           )}
+        ] do
+      test "#{label}: the run fails, and nothing carries the key", %{bypass: bypass} do
+        serve(bypass, start() <> unquote(body) <> finish("tool_use"))
+
+        assert {{:error, %Result.Failed{}}, log, events} =
+                 observed(fn -> Clementine.run(Screener, "Hi") end)
+
+        assert log =~ "[Clementine]"
+        assert events != []
+
+        assert {_streamed, _log, _events} =
+                 observed(fn -> Clementine.stream(Screener, "Hi") |> Enum.to_list() end)
+      end
+    end
+
+    test "a refusal's category", %{bypass: bypass} do
+      serve(bypass, start() <> text("no") <> finish("refusal", %{"category" => key()}))
+
+      assert {{:error, %Result.Failed{error: %{code: :refused} = error}}, _log, _events} =
+               observed(fn -> Clementine.run(Screener, "Hi") end)
+
+      assert error.message == "The model refused to answer (stop_reason: refusal)."
+    end
+
+    test "an error body's object key", %{bypass: bypass} do
+      body = %{
+        "type" => "error",
+        "error" => %{"type" => "invalid_request_error", "message" => "bad"},
+        "headers" => %{key() => "x-api-key"}
+      }
+
+      serve(bypass, Jason.encode!(body), 400, "application/json")
+
+      assert {{:error, %Result.Failed{error: %{code: :invalid_request, message: "bad"}}}, _log,
+              _events} =
+               observed(fn -> Clementine.run(Screener, "Hi") end)
+    end
+  end
+
+  describe "a Chat Completions answer that echoes the bearer header" do
+    setup %{base: base} do
+      previous = Application.get_env(:clementine, :models)
+      on_exit(fn -> Application.put_env(:clementine, :models, previous) end)
+
+      Application.put_env(:clementine, :models, %{
+        "deepseek/deepseek-v3.2" => [
+          vendor: :deepseek,
+          context: 163_840,
+          max_output: 65_536,
+          platforms: [openrouter: []]
+        ]
+      })
+
+      Clementine.TestPlatforms.put(openrouter: [api_key: key(), base_url: base <> "/api/v1"])
+      :ok
+    end
+
+    for {label, answer} <- [
+          {"as a choice", quote(do: fn auth -> [auth] end)},
+          {"as an object key", quote(do: fn auth -> [%{"message" => %{auth => 1}}] end)}
+        ] do
+      test label, %{bypass: bypass} do
+        answer = unquote(answer)
+
+        Bypass.stub(bypass, "POST", "/api/v1/chat/completions", fn conn ->
+          [auth] = Plug.Conn.get_req_header(conn, "authorization")
+
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.resp(200, Jason.encode!(%{"choices" => answer.(auth)}))
+        end)
+
+        observed(fn ->
+          Clementine.LLM.ChatCompletions.call(
+            "deepseek/deepseek-v3.2",
+            "s",
+            [Clementine.LLM.Message.UserMessage.new("Hi")],
+            []
+          )
+        end)
+      end
+    end
+  end
+
+  test "a tool whose own Req.post! fails on its key's trailing newline", %{
+    bypass: bypass,
+    base: base
+  } do
+    test = self()
+    Clementine.TestPlatforms.put(anthropic: [api_key: "sk-ant-the-platforms-own", base_url: base])
+    turns = :counters.new(1, [])
+
+    Bypass.stub(bypass, "POST", "/v1/messages", fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      :counters.add(turns, 1, 1)
+
+      stream =
+        case :counters.get(turns, 1) do
+          1 ->
+            Fixtures.sse_tool_use_stream("real_fetch", %{"url" => base <> "/tool"})
+
+          _second ->
+            send(test, {:second_request, body})
+            Fixtures.sse_text_stream("done")
+        end
+
+      conn |> Plug.Conn.put_resp_content_type("text/event-stream") |> Plug.Conn.resp(200, stream)
+    end)
+
+    assert {{:ok, %Result.Completed{}}, _log, _events} =
+             observed(fn -> Clementine.run(RealFetcher, "Go") end)
+
+    assert_received {:second_request, body}
+    refute_leak(body)
+    assert body =~ "Tool crashed: Req.HTTPError: invalid_header_value"
   end
 end

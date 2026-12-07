@@ -161,6 +161,9 @@ defmodule Clementine.LLM.ChatCompletionsStreamParser do
 
   defp tool_call_events(_other, state), do: {[], state}
 
+  defp string_or(value, _default) when is_binary(value) and value != "", do: value
+  defp string_or(_value, default), do: default
+
   defp tool_call_event(call, state) do
     index = Map.get(call, "index", 0)
     function = Map.get(call, "function") || %{}
@@ -169,8 +172,10 @@ defmodule Clementine.LLM.ChatCompletionsStreamParser do
     {start_events, state} =
       case Map.get(state.index_call_ids, index) do
         nil ->
-          call_id = Map.get(call, "id") || "tool_call_#{index}"
-          name = Map.get(function, "name", "unknown")
+          # Only a string id or name is kept: anything else in them is not
+          # the API's, and would reach the engine as it stands.
+          call_id = string_or(Map.get(call, "id"), "tool_call_#{index}")
+          name = string_or(Map.get(function, "name"), "unknown")
 
           {[{:tool_use_start, call_id, name}],
            %{

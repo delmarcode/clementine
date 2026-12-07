@@ -249,7 +249,8 @@ defmodule Clementine.LLM.StreamParser do
   defp convert_event("content_block_start", %{
          "index" => index,
          "content_block" => %{"type" => "tool_use", "id" => id, "name" => name}
-       }) do
+       })
+       when is_binary(id) and is_binary(name) do
     [{:content_block_start, index, :tool_use}, {:tool_use_start, id, name}]
   end
 
@@ -264,7 +265,8 @@ defmodule Clementine.LLM.StreamParser do
   defp convert_event("content_block_start", %{
          "index" => index,
          "content_block" => %{"type" => "redacted_thinking", "data" => data}
-       }) do
+       })
+       when is_binary(data) do
     [{:content_block_start, index, :redacted_thinking}, {:redacted_thinking, data}]
   end
 
@@ -273,7 +275,8 @@ defmodule Clementine.LLM.StreamParser do
   defp convert_event("content_block_start", %{
          "index" => index,
          "content_block" => %{"type" => "server_tool_use", "id" => id, "name" => name}
-       }) do
+       })
+       when is_binary(id) and is_binary(name) do
     [{:content_block_start, index, :server_tool_use}, {:server_tool_use_start, id, name}]
   end
 
@@ -290,28 +293,32 @@ defmodule Clementine.LLM.StreamParser do
   defp convert_event("content_block_delta", %{
          "index" => _index,
          "delta" => %{"type" => "text_delta", "text" => text}
-       }) do
+       })
+       when is_binary(text) do
     [{:text_delta, text}]
   end
 
   defp convert_event("content_block_delta", %{
          "index" => index,
          "delta" => %{"type" => "thinking_delta", "thinking" => text}
-       }) do
+       })
+       when is_binary(text) do
     [{:thinking_delta, index, text}]
   end
 
   defp convert_event("content_block_delta", %{
          "index" => _index,
          "delta" => %{"type" => "signature_delta", "signature" => signature}
-       }) do
+       })
+       when is_binary(signature) do
     [{:signature_delta, signature}]
   end
 
   defp convert_event("content_block_delta", %{
          "index" => _index,
          "delta" => %{"type" => "input_json_delta", "partial_json" => json}
-       }) do
+       })
+       when is_binary(json) do
     [{:input_json_delta, json}]
   end
 
@@ -339,8 +346,28 @@ defmodule Clementine.LLM.StreamParser do
     [{:error, error}]
   end
 
+  # A block or delta of a type the engine acts on, whose fields are not
+  # the strings the API documents, ends the turn as an error naming its
+  # type, rather than reaching the engine to fail there on what it holds.
+  defp convert_event(event, %{"content_block" => %{"type" => type}})
+       when event == "content_block_start" and
+              type in ["text", "tool_use", "redacted_thinking", "server_tool_use"],
+       do: [{:error, malformed(type)}]
+
+  defp convert_event("content_block_delta", %{"delta" => %{"type" => type}})
+       when type in ["text_delta", "thinking_delta", "signature_delta", "input_json_delta"],
+       do: [{:error, malformed(type)}]
+
   defp convert_event(_unknown_type, _data) do
     []
+  end
+
+  defp malformed(type) do
+    %{
+      "type" => "stream_parse_error",
+      "message" => "Malformed #{type}",
+      "reason" => "a field of the #{type} is not the string the API documents"
+    }
   end
 
   defmodule Accumulator do
@@ -569,12 +596,19 @@ defmodule Clementine.LLM.StreamParser do
       }
     end
 
-    defp error_reason({:not_an_object, parsed}) do
-      "expected a JSON object, got: #{inspect(parsed)}"
-    end
+    # By the JSON's type and where it failed, never its value: the input
+    # builds up across deltas, so a key split between two of them is in
+    # no single event a scrub could reach.
+    defp error_reason({:not_an_object, parsed}),
+      do: "expected a JSON object, got #{json_type(parsed)}"
 
-    defp error_reason(%_{} = reason), do: Exception.message(reason)
-    defp error_reason(reason), do: inspect(reason)
+    defp error_reason(reason), do: Clementine.LLM.Transport.json_failure(reason)
+
+    defp json_type(value) when is_binary(value), do: "a string"
+    defp json_type(value) when is_list(value), do: "an array"
+    defp json_type(value) when is_number(value), do: "a number"
+    defp json_type(value) when is_boolean(value), do: "a boolean"
+    defp json_type(nil), do: "null"
 
     @doc "Returns true if the accumulator has captured an error"
     def error?(%__MODULE__{error: nil}), do: false

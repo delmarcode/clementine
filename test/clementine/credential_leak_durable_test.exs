@@ -164,4 +164,83 @@ defmodule Clementine.CredentialLeakDurableTest do
       refute_received :sent
     end
   end
+
+  # The fresh review's durable probes (PR 98): an answer echoing the key
+  # in a field of an unexpected shape, or as an object key.
+  defp sse(type, data), do: "event: #{type}\ndata: #{Jason.encode!(data)}\n\n"
+
+  defp start do
+    message = %{
+      "id" => "m",
+      "type" => "message",
+      "role" => "assistant",
+      "content" => [],
+      "model" => "claude-sonnet-5-5",
+      "usage" => %{"input_tokens" => 3}
+    }
+
+    sse("message_start", %{"type" => "message_start", "message" => message})
+  end
+
+  defp block_start(block),
+    do:
+      sse("content_block_start", %{
+        "type" => "content_block_start",
+        "index" => 0,
+        "content_block" => block
+      })
+
+  for {label, body} <- [
+        {"text_delta's text",
+         quote(
+           do:
+             block_start(%{"type" => "text", "text" => ""}) <>
+               sse("content_block_delta", %{
+                 "type" => "content_block_delta",
+                 "index" => 0,
+                 "delta" => %{"type" => "text_delta", "text" => %{"echo" => key()}}
+               })
+         )},
+        {"redacted_thinking's data",
+         quote(do: block_start(%{"type" => "redacted_thinking", "data" => %{"echo" => key()}}))},
+        {"an error event's object key",
+         quote(
+           do:
+             sse("error", %{
+               "type" => "error",
+               "error" => %{"type" => "api_error", "message" => "x", "echo" => %{key() => true}}
+             })
+         )}
+      ] do
+    test "an answer echoing the key in #{label}", %{bypass: bypass} do
+      System.put_env(@env, key())
+      body = start() <> unquote(body)
+
+      Bypass.stub(bypass, "POST", "/v1/messages", fn conn ->
+        conn |> Plug.Conn.put_resp_content_type("text/event-stream") |> Plug.Conn.resp(200, body)
+      end)
+
+      run_and_search()
+    end
+  end
+
+  test "a 401 echoing the key as an object key", %{bypass: bypass} do
+    System.put_env(@env, key())
+
+    Bypass.stub(bypass, "POST", "/v1/messages", fn conn ->
+      [sent] = Plug.Conn.get_req_header(conn, "x-api-key")
+
+      body = %{
+        "error" => %{"type" => "authentication_error", "message" => "revoked"},
+        "keys" => %{sent => "revoked"}
+      }
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.resp(401, Jason.encode!(body))
+    end)
+
+    {error, _log} = run_and_search()
+    assert %Clementine.Error{code: :auth, message: "revoked"} = error
+  end
 end

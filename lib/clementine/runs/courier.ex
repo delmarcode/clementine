@@ -183,13 +183,13 @@ defmodule Clementine.Runs.Courier do
   rescue
     e ->
       Logger.warning(
-        "#{inspect(host)}.run_event/2 raised: #{Exception.message(e)} " <>
+        "#{inspect(host)}.run_event/2 raised: #{Clementine.LLM.Transport.message(e)} " <>
           "(run: #{run.id}, event: #{event.type})"
       )
   catch
     kind, reason ->
       Logger.warning(
-        "#{inspect(host)}.run_event/2 #{kind}: #{inspect(reason)} " <>
+        "#{inspect(host)}.run_event/2 #{kind}: #{inspect(Clementine.LLM.Transport.safe(reason))} " <>
           "(run: #{run.id}, event: #{event.type})"
       )
   end

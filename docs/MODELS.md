@@ -455,12 +455,16 @@ not `Clementine.Error`'s `message` or `raw`, the stored
   :econnrefused}`), never by a transport exception's message, which can
   quote a header's value.
 - Every credential the request sent is scrubbed (`**redacted**`) from
-  the provider's answer before it becomes the error: an error body
-  (a streamed one decoded first where it is JSON, so an escaped key is
-  caught), a stream's error event, and a raise on an answer of a shape
-  the client does not expect, scrubbed before its message is computed.
-  A chunk that is not JSON is named by the byte it failed at, never
-  quoted. Clementine scrubs whole values and never cuts a key itself; a
+  the provider's answer before Clementine acts on it: an error body (a
+  streamed one decoded first where it is JSON, so an escaped key is
+  caught), and every event of a stream, not only its errors, object
+  keys included. A field of a shape the API does not document ends the
+  call as an error naming the field's type; a raise on such an answer is
+  named by its module, never its message; a chunk that is not JSON, or
+  tool input that is not an object, is named by where it failed or by
+  its JSON type, never quoted. A refusal's category shows only when it
+  is a plain identifier. Stacktraces Clementine keeps or emits carry
+  each frame's arity, never its arguments. Clementine scrubs whole values and never cuts a key itself; a
   masked form a provider quotes (OpenAI's 401 shows a key's first and
   last characters) is left as the provider wrote it.
 - No provider request follows a redirect: Req carries `x-api-key` and

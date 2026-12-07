@@ -185,9 +185,8 @@ defmodule Clementine.LLM.TransportTest do
 
         reason = failure(unquote(client), unquote(model), unquote(opts), unquote(mode))
 
-        assert {:llm_exception, %{message: message}} = refute_leak(reason)
-        # The raise quoted the key, and was scrubbed before its message.
-        assert message =~ "**redacted**"
+        # Named by its module only: its message would quote the answer.
+        assert {:llm_exception, %{message: "raised " <> _module}} = refute_leak(reason)
       end
     end
 
@@ -369,13 +368,13 @@ defmodule Clementine.LLM.TransportTest do
       assert Transport.scrub(term, []) == term
     end
 
-    test "scrub/2 leaves map keys, and a secret too short to be a key, alone" do
-      # A map keeps its shape, and a short "key" (a test's "e") would
-      # mangle every word, or turn overloaded_error into another type.
+    test "scrub/2 reaches a map's keys, and leaves a secret too short to be a key alone" do
+      # A short "key" (a test's "e") would mangle every word, or turn
+      # overloaded_error into another type.
       error = %{"type" => "overloaded_error", "message" => "Overloaded", key() => "x"}
 
       assert Transport.scrub(error, ["e", "overloa"]) == error
-      assert Map.has_key?(Transport.scrub(error, [key()]), key())
+      assert %{"**redacted**" => "x"} = refute_leak(Transport.scrub(error, [key()]))
 
       assert {:api_error, 529, %{"type" => "overloaded_error"}} =
                Transport.failure({:api_error, 529, Jason.encode!(error)}, ["e"])

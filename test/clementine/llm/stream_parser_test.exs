@@ -706,7 +706,7 @@ defmodule Clementine.LLM.StreamParserTest do
 
       assert Accumulator.error?(acc)
       assert acc.blocks == []
-      assert acc.error["reason"] == "expected a JSON object, got: []"
+      assert acc.error["reason"] == "expected a JSON object, got an array"
     end
 
     test "collect_stream returns parser errors" do

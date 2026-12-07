@@ -102,9 +102,13 @@ defmodule Clementine.Error do
     "#{stop_text(reason)} (#{said})."
   end
 
+  # Only a plain identifier (`cyber`, `content_filter`): the details are
+  # the provider's answer, which a proxy could fill with the request's
+  # headers.
   defp said(%{} = details) do
     for key <- ["category", "finish_reason"],
         is_binary(details[key]),
+        Regex.match?(~r/\A[a-z_]{1,64}\z/, details[key]),
         do: "#{key}: #{details[key]}"
   end
 
@@ -267,7 +271,7 @@ defmodule Clementine.Error do
       code: :exception,
       message: Clementine.LLM.Transport.message(exception),
       retryable?: false,
-      raw: {:error, Clementine.LLM.Transport.safe_exception(exception), stacktrace}
+      raw: {:error, Clementine.LLM.Transport.safe_exception(exception), arities(stacktrace)}
     }
   end
 
@@ -279,9 +283,25 @@ defmodule Clementine.Error do
       code: :exception,
       message: "#{kind}: #{inspect(reason)}",
       retryable?: false,
-      raw: {kind, reason, stacktrace}
+      raw: {kind, reason, arities(stacktrace)}
     }
   end
+
+  @doc false
+  # A stacktrace with each frame's arguments cut to their count: the
+  # frame a raise starts in can carry the very values that made it raise.
+  @spec arities(Exception.stacktrace()) :: Exception.stacktrace()
+  def arities(stacktrace) when is_list(stacktrace) do
+    Enum.map(stacktrace, fn
+      {module, function, args, location} when is_list(args) ->
+        {module, function, length(args), location}
+
+      frame ->
+        frame
+    end)
+  end
+
+  def arities(other), do: other
 
   @doc "A rollout returned a value outside its closed contract."
   @spec invalid_return(term()) :: t()

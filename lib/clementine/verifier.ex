@@ -119,7 +119,7 @@ defmodule Clementine.Verifier do
         {:retry, "Verifier exited: #{inspect(Clementine.LLM.Transport.safe(reason))}"}
 
       kind, reason ->
-        {:retry, "Verifier error (#{kind}): #{inspect(reason)}"}
+        {:retry, "Verifier error (#{kind}): #{inspect(Clementine.LLM.Transport.safe(reason))}"}
     end
   end
 

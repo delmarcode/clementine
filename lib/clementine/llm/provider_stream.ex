@@ -12,11 +12,13 @@ defmodule Clementine.LLM.ProviderStream do
   # - `idle_timeout:` how long the stream waits for the provider's next
   #   chunk.
   # - `secrets:` the credential values the request carries
-  #   (`Clementine.LLM.Transport.secrets/1`). Every error the stream
-  #   emits, the request's and the provider's stream's alike, is made
-  #   safe with them (`Transport.failure/2`) before it leaves, and so is
-  #   a raise in the request or in the parser, before its message is
-  #   computed (`Transport.raised/3`).
+  #   (`Clementine.LLM.Transport.secrets/1`). Every event the stream
+  #   emits is scrubbed of them before it leaves, not only its errors
+  #   (`Transport.failure/2`): text, thinking, a tool call's id, a stop's
+  #   details. What the parser returns reaches the engine, which may
+  #   raise on a value of an unexpected shape, or store it, outside
+  #   anything that knows the credential. A raise in the request or in
+  #   the parser is named by its module (`Transport.raised/3`).
   def new(parser, request_fun, opts \\ []) when is_function(request_fun, 2) do
     {parser_module, initial} =
       case parser do
@@ -104,7 +106,7 @@ defmodule Clementine.LLM.ProviderStream do
   end
 
   defp safe({:error, reason}, secrets), do: {:error, Transport.failure(reason, secrets)}
-  defp safe(event, _secrets), do: event
+  defp safe(event, secrets), do: Transport.scrub(event, secrets)
 
   defp cleanup({_ref, pid, _parser}), do: stop(pid)
   defp cleanup({:halting, pid}), do: stop(pid)
