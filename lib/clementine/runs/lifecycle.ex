@@ -22,6 +22,7 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     require Logger
 
     alias Clementine.{Emissions, Lease, Result}
+    alias Clementine.LLM.Message
     alias Clementine.Lifecycle.Ecto, as: EctoLifecycle
     alias Clementine.Lifecycle.Ecto.Codec
     alias Clementine.Lifecycle.{Facts, Transition}
@@ -116,11 +117,13 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     # A failed or interrupted end arrives with the run's effect fence
     # (`effects?`), stamped by the adapter from the row this write
-    # committed, and the loop's own end by its step.
+    # committed, and the loop's own end by its step. The row stores a
+    # completed run's output, and the steps a child kept when it ended
+    # without an answer.
     @impl Clementine.Lifecycle.Ecto
     def project(result, %AgentRun{} = run, _ctx) do
       %Config{repo: repo, host: host} = Config.fetch!()
-      run = store_output(repo, result, run)
+      run = store_result(repo, result, run)
 
       # A child tells its parent inside this same transaction: a loop
       # gets a completion, exactly-once at source because a terminal is a
@@ -230,12 +233,13 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
 
     @doc false
     # The Result a terminal row records: the output a completed run
-    # stored and its final turn's stop reason, the error, the cancel reason, the interrupt reason, and the
-    # usage, with the effect fence on a failed or interrupted end. Reads
-    # of a child's end that did not carry its Result (the loop sweep's
-    # synthesized completion, a delegating parent's resume) rebuild it
-    # here. A failed run's messages are not on the row: the host stored
-    # them in run_finished/2.
+    # stored and its final turn's stop reason, the error, the cancel
+    # reason, the interrupt reason, and the usage, with the effect fence
+    # on a failed or interrupted end. Reads of a child's end that did not
+    # carry its Result (the loop sweep's synthesized completion, a
+    # delegating parent's resume) rebuild it here, without the steps a
+    # turn kept: the host stored those in run_finished/2, and the row
+    # keeps a child's only for a retry to continue from (kept_steps/1).
     @spec terminal_result(AgentRun.t()) :: Result.t()
     def terminal_result(%AgentRun{} = row) do
       facts = Codec.to_facts(row, @fields)
@@ -272,13 +276,38 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
       end
     end
 
-    defp store_output(repo, %Result.Completed{output: output, stop_reason: reason}, run) do
-      result = %{"output" => output, "stop_reason" => reason}
+    defp store_result(repo, %Result.Completed{output: output, stop_reason: reason}, run),
+      do: put_result(repo, run, %{"output" => output, "stop_reason" => reason})
+
+    # A child that ended with steps and no answer keeps them on its row,
+    # for a retry under its tag to continue from (Clementine.Runs.Worker):
+    # the host's copy of a turn's is the thread's, stored where the host
+    # chooses, and the runtime reads only its own tables.
+    defp store_result(
+           repo,
+           %kind{messages: [_ | _] = messages},
+           %AgentRun{parent_id: parent} = run
+         )
+         when kind in [Result.Failed, Result.Cancelled, Result.Interrupted] and is_binary(parent),
+         do: put_result(repo, run, %{"messages" => Enum.map(messages, &Message.to_map/1)})
+
+    defp store_result(_repo, _result, run), do: run
+
+    defp put_result(repo, run, result) do
       {1, _} = repo.update_all(from(r in AgentRun, where: r.id == ^run.id), set: [result: result])
       %{run | result: result}
     end
 
-    defp store_output(_repo, _result, run), do: run
+    @doc false
+    # The steps an ended child kept, as its row stores them: [] for a
+    # completed child, or one that kept none. A row it cannot read raises
+    # ArgumentError, which fails the claim that reads it rather than
+    # continue without steps that may show an effect.
+    @spec kept_steps(AgentRun.t()) :: [Clementine.LLM.Message.message()]
+    def kept_steps(%AgentRun{result: %{"messages" => messages}}) when is_list(messages),
+      do: Enum.map(messages, &Message.from_map/1)
+
+    def kept_steps(%AgentRun{}), do: []
 
     defp exports?(nil, _callback), do: false
     defp exports?(host, callback), do: function_exported?(host, callback, 2)

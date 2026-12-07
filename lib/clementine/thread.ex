@@ -39,27 +39,52 @@ defmodule Clementine.Thread do
     running turn and answers the message once the cancel completes; a
     turn waiting on a retry is dropped for it instead, since nothing is
     running. Messages queue in arrival order either way.
-  - `"on_failure"`: `"surface"` (the default) moves on from a turn that
-    failed; the host saw its `Clementine.Result.Failed`. `"retry"` runs
-    the turn again after `"retry_after_ms"` (default `300000`, five
-    minutes), under the same tag, when a retry can repeat nothing (below).
-  - `"retry_interrupted"`: `true` (the default) runs a turn whose node
-    died again at once, when the reaper's `Clementine.Result.Interrupted`
-    arrives, when a retry can repeat nothing.
+  - `"on_failure"`: `"retry"` (the default) continues a turn whose error
+    is retryable after `"retry_after_ms"` (default `60000`, a minute).
+    `"surface"` moves on from every failed turn; the host saw its
+    `Clementine.Result.Failed`.
+  - `"retry_interrupted"`: `true` (the default) continues a turn whose
+    node died before it had effects, at once, when the reaper's
+    `Clementine.Result.Interrupted` arrives.
 
-  A turn is retried only when its run had no effects (`effects?: false`
-  on the result: no tool that is not `retry: :safe` ran, the fence a
-  drain's requeue reads), so a retry never sends an email twice; and a
-  failed turn only when its error is retryable (`Clementine.Error`'s
-  `retryable?`: an overloaded or rate-limited provider, an outage, the
-  network). A refused, cut-off, or empty turn, an answer that did not
-  decode, and a turn out of iterations or time would get the same answer
-  again, so the thread moves on from it, as from any turn it does not
-  retry. A turn is retried at most once, whichever policy asked, and
-  the retry runs under the same tag, so `Clementine.Runs.child/2` finds
-  it where it found the first attempt. Args outside this contract end
-  the loop `failed` in its first step, with the reason in the run's
-  error.
+  ## Retries continue
+
+  A retry continues the turn from what its earlier attempt kept: the
+  same tag, so `Clementine.Runs.child/2` finds it where it found the
+  first attempt, and the same message. The retry reads the thread
+  before the message (`c:Clementine.Agent.history/1`), then the message,
+  then the steps the attempt kept (its result's `messages`), and its
+  model goes on from the last tool result, with no prompt of its own.
+  It sees every tool call that ran and what it answered, so it repeats
+  none of them: an email sent before the provider failed is sent once,
+  and the customer still gets the reply. With no steps kept, the retry
+  starts from the message, as the first attempt did. The retry's own
+  result holds only its own steps, so a host that stores every attempt's
+  `messages` in the order the attempts ended, after the message, holds
+  each step once (`guides/runtime.md`).
+
+  The thread retries:
+
+  - a failed turn whose error is retryable (`Clementine.Error`'s
+    `retryable?`: an overloaded or rate-limited provider, an outage, the
+    network, a stalled stream), with or without effects. Only a provider
+    call fails that way, and the engine makes one only after every tool
+    call before it settled, so the kept steps show every effect;
+  - an interrupted turn with no effects (`effects?: false`: no tool that
+    is not `retry: :safe` ran). The reaper's interrupt carries no steps,
+    so its retry starts from the message, which repeats nothing that
+    acted.
+
+  It moves on from everything else. A refused, cut-off, or empty turn,
+  an answer that did not decode, and a turn out of iterations or time
+  would get the same answer again. A cancel asked the turn to stop; the
+  next message's turn reads what it kept. A turn reaped after it had
+  effects kept no steps, so a retry could repeat them. A turn is retried
+  at most once, whichever policy asked: a provider still failing after
+  the provider client's own retries and a minute's wait is an outage,
+  and the messages queued behind the turn wait while it does. Args
+  outside this contract end the loop `failed` in its first step, with
+  the reason in the run's error.
 
   ## Messages
 
@@ -96,8 +121,8 @@ defmodule Clementine.Thread do
   alias Clementine.{Error, Result}
 
   @busy ~w(queue interrupt)
-  @on_failure ~w(surface retry)
-  @default_retry_after_ms :timer.minutes(5)
+  @on_failure ~w(retry surface)
+  @default_retry_after_ms :timer.minutes(1)
 
   @impl Clementine.Loop
   def init(args) when is_map(args) do
@@ -175,13 +200,15 @@ defmodule Clementine.Thread do
   # was dead-lettered. The mailbox never jams; nothing to decide.
   def handle({:input_failed, _ref, _error}, state), do: {:ok, state, []}
 
-  # A turn runs again only when that repeats nothing. Its run had no
+  # A turn runs again only when that repeats nothing; the worker
+  # continues it from the steps earlier attempts kept. A failure's error
+  # is one the same request can get past (`retryable?`), which only a
+  # provider call raises, after every batch before it settled, so its
+  # kept steps show every effect. An interrupt's may not (the reaper's
+  # keeps none, a drain's drops the call it killed), so it needs no
   # effects: `false`, the fence a drain's requeue reads, and never nil,
-  # which is a lifecycle that did not say. A failure's error is one the
-  # same request can get past (`retryable?`); a refused, cut-off, or
-  # empty turn, an answer that did not decode, and a turn out of
-  # iterations or time get the same answer again.
-  defp retry(%Result.Failed{effects?: false, error: %Error{retryable?: true}}, state),
+  # which is a lifecycle that did not say.
+  defp retry(%Result.Failed{error: %Error{retryable?: true}}, state),
     do: if(state["on_failure"] == "retry", do: :later)
 
   defp retry(%Result.Interrupted{effects?: false}, state),
@@ -195,7 +222,7 @@ defmodule Clementine.Thread do
     with :ok <- known_keys(args),
          {:ok, agent} <- agent(args),
          {:ok, busy} <- choice(args, "busy", @busy, "queue"),
-         {:ok, on_failure} <- choice(args, "on_failure", @on_failure, "surface"),
+         {:ok, on_failure} <- choice(args, "on_failure", @on_failure, "retry"),
          {:ok, retry_after_ms} <- retry_after_ms(args),
          {:ok, retry_interrupted} <- retry_interrupted(args) do
       {:ok,

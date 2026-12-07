@@ -274,18 +274,39 @@ says so; a run that did nothing at all fails:
   results that say so. Store them in `run_finished/2` like a failed
   turn's: whatever ended the turn, store `result.messages`. The
   reaper's interrupt carries `[]`: the steps lived in the process that
-  died (its trace keeps what its fidelity allows).
+  died (its trace keeps what its fidelity allows). So do a cancel and
+  a wait ceiling that end a run parked on an approval, which no
+  execution holds: the checkpoint has the steps, and handing them over
+  is planned with the reaper's (OPS-312).
 - Keep the user's message that drew a refusal in the thread too: it is
   what the user said, and two user messages in a row are valid on
   every provider.
-- Store the user's message when it arrives, and from `run_finished/2`
-  only the turn's `messages` (a completed turn's, and the kept steps of
-  a failed, cancelled, or interrupted one); `history/1` reads what came
-  before the turn's message.
-  Storing the prompt at the turn's end (`[input_message | messages]`)
-  stores a retried turn's prompt twice, since a thread's `"retry"` ends
-  the same turn again, and never stores an interrupted or cancelled
-  turn's, since neither result carries `input_message`.
+- **What a host stores, in what order.** Store the user's message when
+  it arrives. From `run_finished/2`, store every run's `messages`,
+  whatever ended it (a completed turn's, and the kept steps of a failed,
+  cancelled, or interrupted one), after that message, in the order the
+  runs ended. `history/1` reads what came before the turn's message.
+  Never store `[input_message | messages]` at the turn's end: a retry
+  would store the prompt twice, and neither a cancel nor an interrupt
+  carries `input_message`.
+- **A retry continues the turn.** When a thread retries a turn
+  (`Clementine.Thread`'s `"on_failure"` and `"retry_interrupted"`), the
+  retry is a new run under the same tag, with the same metadata. It
+  reads the thread before the message, then the message, then the steps
+  every earlier run of the turn kept (the runtime keeps its own copy on
+  their rows), and the model goes on from the last tool result: no
+  prompt of its own, and no tool call it can see runs again. Its
+  `messages` hold only its own steps. So a provider that fails after the
+  turn sent an email gives the customer one email and a reply, and the
+  stored thread is `[message, first run's messages, retry's messages]`,
+  each step once, in the order the model saw them, which is what keeps
+  its thinking and its prompt cache on every later turn.
+  Key a turn's stored messages by its message (`metadata["message_id"]`),
+  not by `run.id`, and give each run its own idempotency keys
+  (`run.id` and the index): otherwise a retry's messages sort as
+  another turn's, after a message the user sent while it waited.
+  A script continues a failed run the same way:
+  `Clementine.run(agent, prompt, messages: history, continues: failed.messages)`.
 - A refusal is usually not the last word. Anthropic's advice is to send
   the same request to another Claude model, which usually answers it.
   Its server-side fallback (`fallbacks: "default"`, a beta) does that
@@ -320,8 +341,12 @@ What each kind of agent does with it:
   that is not "no statements" either, so have the model say so when a
   packet has none. Statements recorded before a failure are partial
   evidence; never conclude an absence from them.
-- **A chat turn** (yakky's patient assistant, Meli). The turn fails and
-  the thread moves on (`on_failure: "surface"`). Show a refusal as the
+- **A chat turn** (yakky's patient assistant, Meli). On a retryable
+  error (an overloaded or rate-limited provider, an outage, the
+  network) the thread continues the turn a minute later, from its kept
+  steps, so the user is still answered and no tool runs twice
+  (`"on_failure": "retry"`, the default; `"surface"` moves on). Every
+  other failure ends the turn, and the thread moves on. Show a refusal as the
   assistant declining, not as a crash, and take down the text the turn
   streamed before it: Anthropic says to discard it. Keep the user's
   message, and offer to try again (on another model, once you can). Show
@@ -331,12 +356,11 @@ What each kind of agent does with it:
   a way to ask again), never silence, and store the turn's messages as
   usual: the empty turn is what closes its tool calls (a sent email, a
   flagged emergency). `:empty` (a turn that did nothing) shows the same.
-  A thread never retries a refused, cut-off, or empty turn, or one
-  whose tools had effects: `"on_failure": "retry"` runs a failed turn
-  again only when its error is retryable (an overloaded provider, an
-  outage) and its run had no effects (`Result.Failed`'s `effects?`), so
-  a retry never sends an email twice. The effects of a delegate the turn
-  asked count as the turn's.
+  A thread never retries a refused, cut-off, or empty turn: the same
+  request gets the same answer. A retryable failure continues whatever
+  the turn's effects (`Result.Failed`'s `effects?`): only a provider
+  call fails that way, after every tool call before it settled, so the
+  kept steps show each one, a delegate's answer included.
 
 In tests, script the stop through the Anthropic fake
 (`expect_claude_turn/2`):
@@ -742,14 +766,14 @@ defmodule MyApp.Agents.Host do
 
   # What must happen when a run ends. Inside the transaction that ends
   # it: these writes, and the mail job, commit with the run's end or not
-  # at all. A chat turn stores its messages here, and a failed one the
-  # steps it completed (its tool calls and their results), after the
-  # user's message, which the app stored when it arrived: a retry never
-  # stores it twice, and an interrupted or cancelled turn never loses it.
+  # at all. A chat turn stores its messages here, whatever ended it (a
+  # failed, cancelled, or interrupted one's are the steps it settled),
+  # after the user's message, which the app stored when it arrived, and
+  # after what earlier runs of the turn stored: a retry continues from
+  # those and returns only its own.
   @impl true
-  def run_finished(%{agent_key: "chat"} = run, %ended{} = result)
-      when ended in [Result.Completed, Result.Failed] do
-    MyApp.Chat.append_reply!(run.subject_id, run.metadata["message_id"], result.messages)
+  def run_finished(%{agent_key: "chat"} = run, %{messages: messages}) do
+    MyApp.Chat.append_reply!(run.subject_id, run.metadata["message_id"], run.id, messages)
   end
 
   def run_finished(run, %Result.Completed{output: output}) do
@@ -911,7 +935,9 @@ a sweep, a burst that outgrows the queue, the reaper, and the drain.
   platform's termination grace above it, so fewer drains land mid-call.
 - **Retries.** None (`max_attempts: 1`): a failed or interrupted run may
   already have acted. The reaper interrupts; only the drain requeues,
-  from what the run settled.
+  from what the run settled. A loop's retry (a thread's) is a new run
+  under the same tag, which continues from the steps the runs before
+  it kept.
 
 ## Moving from a copied runtime
 

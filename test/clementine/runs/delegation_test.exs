@@ -878,6 +878,36 @@ defmodule Clementine.Runs.DelegationTest do
       assert_received {:read, [{"tu_1", "Said.", false}]}
       assert %AgentRun{status: "completed", lease_epoch: 3} = Runs.get(parent_id)
     end
+
+    test "drained at its resume's checks, before the answers settle, requeues with them " <>
+           "settled: nothing interrupts it" do
+      parent_id = park!([ask("tu_1", "test_echo", "Say it.")])
+      [echo] = children(parent_id)
+      expect_turn(text_events("Said."))
+      assert :ok = perform!(echo)
+
+      # The drain is already waiting when the resumed parent is claimed.
+      send(self(), {:clementine, :drain})
+      assert :ok = perform!(parent_id)
+      refute_received {:run_finished, %AgentRun{id: ^parent_id}, _result}
+
+      assert %{
+               status: :queued,
+               resume: %{payload: :elapsed},
+               suspension: %{checkpoint: %{pending: nil, messages: messages}}
+             } = facts(parent_id)
+
+      assert %Clementine.LLM.Message.ToolResultMessage{
+               content: [%{tool_use_id: "tu_1", content: "Said."}]
+             } = List.last(messages)
+
+      # The next node continues from it: no child starts again.
+      expect_reply("Said it.")
+      assert :ok = perform!(parent_id)
+      assert_received {:read, [{"tu_1", "Said.", false}]}
+      assert [_echo] = children(parent_id)
+      assert %AgentRun{status: "completed"} = Runs.get(parent_id)
+    end
   end
 
   # The suspension body the engine parks on for one delegate call.

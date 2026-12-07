@@ -27,12 +27,14 @@ defmodule ClementineSmoke.Agents.Host do
   def run_transition(_run, _transition), do: :ok
 
   # The user's message was stored when it arrived, so a thread's retry
-  # of a failed turn never stores it twice, and an interrupted or
-  # cancelled turn never loses it. The turn stores what it said.
+  # never stores it twice, and an interrupted or cancelled turn never
+  # loses it. Every run of the turn stores what it said, whatever ended
+  # it, after the message and in the order the runs ended: a retry
+  # continues from the steps the run before it kept and says only what
+  # it adds.
   @impl true
-  def run_finished(%{agent_key: "chat"} = run, %ended{} = result)
-      when ended in [Result.Completed, Result.Failed] do
-    Conversations.append_reply!(run.subject_id, run.metadata["message_id"], result.messages)
+  def run_finished(%{agent_key: "chat"} = run, %{messages: messages}) do
+    Conversations.append_reply!(run.subject_id, run.metadata["message_id"], messages)
   end
 
   def run_finished(_run, _result), do: :ok

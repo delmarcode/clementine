@@ -35,6 +35,8 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     # How long a job waits when it arrives before the runtime is up.
     @not_ready_snooze 1
 
+    @ended Enum.map(Facts.terminal_statuses(), &Atom.to_string/1)
+
     @impl Oban.Worker
     def perform(%Oban.Job{args: %{"run_id" => run_id}} = job) do
       Logger.metadata(run_id: run_id)
@@ -197,6 +199,7 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
             agent: agent,
             input: prompt,
             messages: history,
+            continues: continues(config, row),
             context:
               Map.merge(tool_context!(module, agent), %{
                 run_id: row.id,
@@ -286,6 +289,26 @@ if Code.ensure_loaded?(Oban) and Code.ensure_loaded?(Ecto.Query) do
     end
 
     defp resolve(_host, _callback, _type, _id), do: {:ok, nil}
+
+    # A child its loop runs again under the same tag (a thread's retry)
+    # continues from the steps its earlier attempts kept, oldest first:
+    # the same ones at every claim, a resume's included, since an ended
+    # run never changes and the tag holds one live child at a time. Each
+    # attempt's own steps are on its row (Clementine.Runs.Lifecycle), so
+    # nothing in them runs again and nothing is stored twice.
+    defp continues(%Config{repo: repo}, %AgentRun{parent_id: parent_id} = row)
+         when is_binary(parent_id) do
+      from(r in AgentRun,
+        where: r.parent_id == ^parent_id and r.id != ^row.id,
+        where: r.tag_kind == ^row.tag_kind and r.tag_id == ^row.tag_id,
+        where: r.status in ^@ended,
+        order_by: [asc: r.inserted_at, asc: r.id]
+      )
+      |> repo.all()
+      |> Enum.flat_map(&Lifecycle.kept_steps/1)
+    end
+
+    defp continues(_config, %AgentRun{}), do: []
 
     # A run resumed from a checkpoint continues from the messages the
     # checkpoint holds, history and prompt included, so its history is

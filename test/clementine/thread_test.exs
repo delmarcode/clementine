@@ -5,8 +5,9 @@ defmodule Clementine.ThreadTest do
   observed through the children the thread asked for and the model calls
   they made; then the decision table on its own, where the script path
   cannot reach (a turn interrupted twice, a stale fire, bad args). A
-  retry never repeats an effectful tool, nor a failure the same request
-  would meet again.
+  retry continues from what the failed attempt kept, so it never repeats
+  an effectful tool, and never retries a failure the same request would
+  meet again.
   """
 
   use ExUnit.Case, async: true
@@ -14,6 +15,7 @@ defmodule Clementine.ThreadTest do
   import Mox
 
   alias Clementine.Lifecycle.Facts
+  alias Clementine.LLM.Message.{AssistantMessage, Content, ToolResultMessage, UserMessage}
   alias Clementine.{Error, Loop, Result, Rollout, Thread}
 
   @moduletag capture_log: true
@@ -121,26 +123,73 @@ defmodule Clementine.ThreadTest do
   end
 
   describe "run_local: on_failure" do
-    test "surface: a failed turn is over; the next message is answered" do
-      expect_failure()
+    test "surface: a failed turn is over, retryable or not; the next message is answered" do
+      expect_overloaded()
       expect_answer("two")
 
-      run_thread(%{"agent" => "chat"}, [message("m1", "one"), message("m2", "two")])
+      run_thread(%{"agent" => "chat", "on_failure" => "surface"}, [
+        message("m1", "one"),
+        message("m2", "two")
+      ])
 
       assert spawns() == [{{:turn, "m1"}, "one"}, {{:turn, "m2"}, "two"}]
     end
 
-    test "retry: a retryable failure with no effects runs again under the same tag after the delay, then the queue moves" do
+    test "retry (the default): a retryable failure runs again under the same tag after the delay, then the queue moves" do
       expect_overloaded()
       expect_answer("one, retried")
       expect_answer("two")
 
       run_thread(
-        %{"agent" => "chat", "on_failure" => "retry", "retry_after_ms" => :timer.minutes(5)},
+        %{"agent" => "chat", "retry_after_ms" => :timer.minutes(5)},
         [message("m1", "one"), message("m2", "two")]
       )
 
       assert spawns() == [{{:turn, "m1"}, "one"}, {{:turn, "m1"}, "one"}, {{:turn, "m2"}, "two"}]
+
+      # Nothing was kept, so the retry starts from the message.
+      assert prompts_seen() == ["one", "two"]
+    end
+
+    test "retry: a turn that sent its reply and then met an overloaded provider continues " <>
+           "from its steps: the reply went once, and the turn answers" do
+      Process.register(self(), :clementine_thread_test)
+      test = self()
+      expect_tool_call("send_reply")
+      expect_overloaded()
+
+      # The retry's request: the message, then the send and its result
+      # the first attempt kept, closed by its empty turn. No second
+      # prompt, and the model goes on from the result.
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, messages, _tools, _opts ->
+        send(test, {:continued, messages})
+
+        [
+          {:text_delta, "I replied."},
+          {:message_delta, %{"stop_reason" => "end_turn"},
+           %{"input_tokens" => 7, "output_tokens" => 3}}
+        ]
+      end)
+
+      expect_answer("two")
+
+      run_thread(
+        %{"agent" => "chat", "retry_after_ms" => 1_000},
+        [message("m1", "one"), message("m2", "two")],
+        tools: [SendReply]
+      )
+
+      assert spawns() == [{{:turn, "m1"}, "one"}, {{:turn, "m1"}, "one"}, {{:turn, "m2"}, "two"}]
+      assert_received :reply_sent
+      refute_received :reply_sent
+
+      assert_received {:continued,
+                       [
+                         %UserMessage{content: "one"},
+                         %AssistantMessage{content: [%Content.ToolUse{name: "send_reply"}]},
+                         %ToolResultMessage{content: [%Content.ToolResult{content: "sent"}]},
+                         %AssistantMessage{content: []}
+                       ]}
     end
 
     test "retry: the retry fails too; the turn is over" do
@@ -225,7 +274,7 @@ defmodule Clementine.ThreadTest do
       assert_received :reply_sent
       refute_received :reply_sent
 
-      assert [[%Clementine.LLM.Message.Content.ToolResult{content: "sent"}], "two"] =
+      assert [[%Content.ToolResult{content: "sent"}], "two"] =
                prompts_seen()
     end
 
@@ -269,14 +318,14 @@ defmodule Clementine.ThreadTest do
   end
 
   describe "init/1" do
-    test "defaults: queue, surface, five minutes, retry interrupted" do
+    test "defaults: queue, retry after a minute, retry interrupted" do
       assert {:ok, state, []} = Thread.init(%{"agent" => "chat"})
 
       assert state == %{
                "agent" => "chat",
                "busy" => "queue",
-               "on_failure" => "surface",
-               "retry_after_ms" => 300_000,
+               "on_failure" => "retry",
+               "retry_after_ms" => 60_000,
                "retry_interrupted" => true,
                "turn" => nil,
                "queue" => [],
@@ -327,18 +376,21 @@ defmodule Clementine.ThreadTest do
                Thread.handle({:completed, {:turn, "m1"}, overloaded(effects?: false)}, state)
     end
 
-    test "a retry runs only a turn that repeats nothing: no effects, and an error a retry gets past" do
-      state = idle(%{"on_failure" => "retry"})
+    test "a retry runs only a turn that repeats nothing: an error a retry gets past, or an interrupt with no effects" do
+      state = idle()
+      retry_later = [{:timer, {:retry, "m1"}, 60_000}]
 
       cases = [
-        {overloaded(effects?: false), [{:timer, {:retry, "m1"}, 300_000}]},
+        {overloaded(effects?: false), retry_later},
+        # It sent an email, then failed at the provider: the retry
+        # continues from the kept steps, which show the send.
+        {overloaded(effects?: true), retry_later},
+        {overloaded(effects?: nil), retry_later},
         {died(effects?: false),
          [{:run, {:turn, "m1"}, %{"agent" => "chat", "metadata" => %{}, "prompt" => "one"}}]},
-        # It sent an email, then failed: running it again sends another.
-        {overloaded(effects?: true), []},
+        # The reaper kept no steps: running it again sends another.
         {died(effects?: true), []},
         # A lifecycle that did not say whether the run had effects.
-        {overloaded(effects?: nil), []},
         {died(effects?: nil), []},
         # The same request meets the same answer.
         {failed(:refused, effects?: false), []},
@@ -360,8 +412,8 @@ defmodule Clementine.ThreadTest do
 
     test "each policy switches its own retry off" do
       for {args, result} <- [
-            {%{}, overloaded(effects?: false)},
-            {%{"on_failure" => "retry", "retry_interrupted" => false}, died(effects?: false)}
+            {%{"on_failure" => "surface"}, overloaded(effects?: false)},
+            {%{"retry_interrupted" => false}, died(effects?: false)}
           ] do
         {:ok, state, _} = Thread.handle({:message, message("m1", "one")}, idle(args))
 
@@ -374,7 +426,7 @@ defmodule Clementine.ThreadTest do
       state = idle(%{"busy" => "interrupt", "on_failure" => "retry"})
       {:ok, state, _} = Thread.handle({:message, message("m1", "one")}, state)
 
-      {:ok, state, [{:timer, {:retry, "m1"}, 300_000}]} =
+      {:ok, state, [{:timer, {:retry, "m1"}, 60_000}]} =
         Thread.handle({:completed, {:turn, "m1"}, overloaded(effects?: false)}, state)
 
       assert {:ok, state,

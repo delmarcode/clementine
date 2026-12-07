@@ -144,6 +144,9 @@ defmodule Clementine do
   ## Options
 
   - `:messages` - starting message history (default `[]`)
+  - `:continues` - the steps an earlier attempt at this prompt kept (its
+    `Clementine.Result.Failed`'s `messages`, say): the run goes on from
+    them instead of starting over (`Clementine.Rollout.new/1`)
   - `:context` - context map passed to tools (default `%{}`)
   - `:limits` - `[max_iterations: n, max_duration: ms]`; unset keys fall
     back to the agent's defaults
@@ -235,6 +238,7 @@ defmodule Clementine do
       agent: agent,
       input: prompt,
       messages: Keyword.get(opts, :messages, []),
+      continues: Keyword.get(opts, :continues, []),
       context: Keyword.get(opts, :context, %{}),
       limits: Keyword.get(opts, :limits, [])
     )

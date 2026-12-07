@@ -72,6 +72,69 @@ defmodule Clementine.Runs.ThreadTest do
     def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
   end
 
+  defmodule SendEmail do
+    @moduledoc false
+    # Meli's email reply: effectful, no idempotency key. Each call tells
+    # the test, so a repeat shows.
+    use Clementine.Tool,
+      name: "send_email",
+      description: "Sends the reply.",
+      parameters: [body: [type: :string, required: true, description: "The reply."]]
+
+    @impl true
+    def run(%{body: body}, _context) do
+      send(:clementine_runs_test, {:sent, body})
+      {:ok, "sent"}
+    end
+  end
+
+  defmodule FlagEmergency do
+    @moduledoc false
+    # yakky's flag: it commits a care request as it runs.
+    use Clementine.Tool,
+      name: "flag_emergency",
+      description: "Flags the patient's message as an emergency.",
+      parameters: [reason: [type: :string, required: true, description: "Why."]]
+
+    @impl true
+    def run(%{reason: reason}, _context) do
+      send(:clementine_runs_test, {:flagged, reason})
+      {:ok, "Flagged. Staff are paged."}
+    end
+  end
+
+  defmodule LookUp do
+    @moduledoc false
+    # A read: `retry: :safe`, so it raises no fence.
+    use Clementine.Tool,
+      name: "look_up",
+      description: "Looks up the order.",
+      retry: :safe,
+      parameters: []
+
+    @impl true
+    def run(_args, _context), do: {:ok, "Order 7: shipped."}
+  end
+
+  defmodule Assistant do
+    @moduledoc false
+    # A turn agent with the tools the continuation tests call, its
+    # history the turn's metadata "history", as Mailer's.
+    use Clementine.Agent,
+      key: "test_thread_assistant",
+      turn: true,
+      model: "claude-sonnet-5-5",
+      instructions: "Help the customer.",
+      tools: [
+        Clementine.Runs.ThreadTest.SendEmail,
+        Clementine.Runs.ThreadTest.FlagEmergency,
+        Clementine.Runs.ThreadTest.LookUp
+      ]
+
+    @impl true
+    def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
+  end
+
   defmodule Sender do
     @moduledoc false
     # A task whose one tool has effects: what a turn asks to send.
@@ -339,25 +402,23 @@ defmodule Clementine.Runs.ThreadTest do
                Runs.get(second.id)
     end
 
-    test "a refused turn with no effects is not retried: the same request is refused again" do
+    test "a refused turn is not retried, steps kept or not: the same request is refused again" do
       loop = retrying_thread(22)
       turn = start_turn(loop, "m1", "Something it will not do.")
 
+      claude_turn([{:tool_use, "toolu_1", "echo", %{"message" => "Looking."}}], [])
       claude_turn([{:text, "I can't"}], stop_reason: "refusal")
       assert :ok = perform_job(Worker, %{"run_id" => turn.id})
 
       turn_id = turn.id
 
       assert_received {:run_finished, %AgentRun{id: ^turn_id},
-                       %Result.Failed{
-                         error: %Error{code: :refused},
-                         effects?: false,
-                         messages: []
-                       }}
+                       %Result.Failed{error: %Error{code: :refused}, messages: [_, _, _]}}
 
       assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
       assert state(loop)["turn"] == nil
       refute_enqueued(worker: TimerWorker)
+      assert Runs.turns(loop.id) |> Enum.map(&{&1.tag_id, &1.status}) == [{"m1", "failed"}]
     end
 
     test "a retryable failure with no effects is still retried, under the same tag, after the delay" do
@@ -366,29 +427,21 @@ defmodule Clementine.Runs.ThreadTest do
 
       claude_turn([{:error, "overloaded_error"}], [])
       assert :ok = perform_job(Worker, %{"run_id" => turn.id})
-      assert %AgentRun{status: "failed", effects: false} = Runs.get(turn.id)
+      assert %AgentRun{status: "failed", effects: false, result: nil} = Runs.get(turn.id)
 
-      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
-      assert state(loop)["turn"]["phase"] == "retry_wait"
-
-      [timer] = all_enqueued(worker: TimerWorker, args: %{"run_id" => loop.id})
-      assert :ok = perform(timer)
-      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
-
-      assert {:ok, %AgentRun{status: "queued"} = retry} = Runs.child(loop.id, {:turn, "m1"})
-      assert retry.id != turn.id
+      retry = retry!(loop, "m1", turn)
 
       claude_turn([{:text, "Replied."}], [])
       assert :ok = perform_job(Worker, %{"run_id" => retry.id})
       assert %AgentRun{status: "completed"} = Runs.get(retry.id)
     end
 
-    test "a turn whose delegate sent the reply is not retried when it then fails: the " <>
-           "child's effects are the turn's" do
+    test "a turn whose delegate sent the reply continues when its provider then fails: the " <>
+           "child's answer is in the kept steps, and nothing asks it again" do
       loop = retrying_thread(24, "test_thread_delegator")
       turn = delegated_send!(loop)
 
-      # The resumed turn's provider is overloaded: retryable, but the
+      # The resumed turn's provider is overloaded: retryable, and the
       # turn's delegate already sent.
       claude_turn([{:error, "overloaded_error"}], [])
       assert :ok = perform_job(Worker, %{"run_id" => turn.id})
@@ -398,10 +451,23 @@ defmodule Clementine.Runs.ThreadTest do
       assert_received {:run_finished, %AgentRun{id: ^turn_id},
                        %Result.Failed{error: %Error{code: :overloaded}, effects?: true}}
 
-      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
-      assert state(loop)["turn"] == nil
-      refute_enqueued(worker: TimerWorker)
+      # The retry reads the delegate call and the child's answer, and
+      # answers without asking again.
+      retry = retry!(loop, "m1", turn)
+      claude_turn_seen([{:text, "Your reply went out."}])
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+
+      assert_received {:request,
+                       [
+                         %UserMessage{content: "Have the reply sent."},
+                         %AssistantMessage{content: [%Content.ToolUse{name: "delegate"}]},
+                         %ToolResultMessage{},
+                         %AssistantMessage{content: []}
+                       ]}
+
+      assert %AgentRun{status: "completed"} = Runs.get(retry.id)
       assert [%AgentRun{agent_key: "test_thread_sender"}] = Runs.list(parent: turn.id)
+      assert [] = Runs.list(parent: retry.id)
     end
 
     test "nor is one whose node died after its delegate sent the reply" do
@@ -517,12 +583,18 @@ defmodule Clementine.Runs.ThreadTest do
                %AssistantMessage{content: []}
              ] = cancelled.messages
 
-      # The thread hears the cancel, never the transcript, and moves on.
+      # The thread hears the cancel, never the transcript, and moves on:
+      # a cancel asked the turn to stop, so it does not continue.
       assert [%{input: %{kind: :completed, result: %Result.Cancelled{messages: []}}}] =
                Runs.pending(loop.id)
 
       assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
       assert state(loop)["turn"] == nil
+      refute_enqueued(worker: TimerWorker)
+
+      assert Runs.turns(loop.id) |> Enum.map(&{&1.tag_id, &1.status}) == [
+               {"m1", "cancelled"}
+             ]
 
       stored =
         Enum.map([UserMessage.new("Reply to the customer.") | cancelled.messages], &stored/1)
@@ -562,6 +634,207 @@ defmodule Clementine.Runs.ThreadTest do
       assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
       assert {:ok, %AgentRun{status: "queued"} = again} = Runs.child(loop.id, {:turn, "m1"})
       assert again.id != turn.id
+    end
+  end
+
+  describe "a retry continues the turn" do
+    @describetag runtime: false
+
+    setup do
+      start_supervised!(
+        {Clementine, repo: TestRepo, agents: [Assistant, Thread], host: Clementine.RunsCase.Host}
+      )
+
+      :ok
+    end
+
+    test "Meli: a send, then a provider 500: the retry continues from the send, which goes " <>
+           "once, and the customer is answered" do
+      loop = retrying_thread(41, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+
+      claude_turn(
+        [
+          {:thinking, "Reply by email."},
+          {:tool_use, "toolu_1", "send_email", %{"body" => "It shipped."}}
+        ],
+        []
+      )
+
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:sent, "It shipped."}
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Failed{error: %Error{retryable?: true}, effects?: true} = failed}
+
+      # The row keeps the steps for the retry to continue from.
+      assert %AgentRun{result: %{"messages" => [_, _, _]}} = Runs.get(turn.id)
+
+      # The retry's request is the message, then the send and its result,
+      # closed by the attempt's empty turn: no second prompt. The strict
+      # fake passes it, the send's thinking replayed.
+      retry = retry!(loop, "m1", turn)
+      claude_turn_seen([{:thinking, "Sent already."}, {:text, "I emailed you: it shipped."}])
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      refute_received {:sent, _again}
+
+      assert_received {:request,
+                       [
+                         %UserMessage{content: "Where is my order?"},
+                         %AssistantMessage{content: [_thinking, %Content.ToolUse{id: "toolu_1"}]},
+                         %ToolResultMessage{content: [%Content.ToolResult{content: "sent"}]},
+                         %AssistantMessage{content: []}
+                       ]}
+
+      retry_id = retry.id
+
+      # The retry's result holds its own step only.
+      assert_received {:run_finished, %AgentRun{id: ^retry_id},
+                       %Result.Completed{output: "I emailed you: it shipped."} = completed}
+
+      assert [%AssistantMessage{content: [%Content.Thinking{}, %Content.Text{}]}] =
+               completed.messages
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+
+      # The host stores each run's messages in the order they ended, after
+      # the message, and the next turn replays them under the strict fake.
+      history = host_history("Where is my order?", [failed, completed])
+      assert [_send] = tool_uses(history)
+      next_turn!(loop, history)
+    end
+
+    test "yakky: flag_emergency, then an overloaded provider: the flag is kept, the retry " <>
+           "answers the patient, and there is one flag" do
+      loop = retrying_thread(42, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "I have chest pain.")
+
+      claude_turn(
+        [
+          {:thinking, "This is an emergency."},
+          {:tool_use, "toolu_1", "flag_emergency", %{"reason" => "chest pain"}}
+        ],
+        []
+      )
+
+      # The advice is cut off by the overloaded provider.
+      claude_turn([{:thinking, "Advise."}, {:text, "Call 911"}, {:error, "overloaded_error"}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:flagged, "chest pain"}
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Failed{error: %Error{code: :overloaded}, effects?: true} = failed}
+
+      # The flag is kept; the cut-off advice is not.
+      assert [
+               %AssistantMessage{content: [_, %Content.ToolUse{name: "flag_emergency"}]},
+               %ToolResultMessage{},
+               %AssistantMessage{content: []}
+             ] = failed.messages
+
+      retry = retry!(loop, "m1", turn)
+      claude_turn([{:thinking, "Advise now."}, {:text, "Call 911 now. Staff are paged."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      refute_received {:flagged, _again}
+
+      retry_id = retry.id
+
+      assert_received {:run_finished, %AgentRun{id: ^retry_id},
+                       %Result.Completed{output: "Call 911 now. Staff are paged."} = completed}
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      history = host_history("I have chest pain.", [failed, completed])
+      assert [%Content.ToolUse{name: "flag_emergency"}] = tool_uses(history)
+      next_turn!(loop, history)
+    end
+
+    test "a lookup, then a provider 500: no effects, and the retry still continues; the " <>
+           "host's history holds each step once" do
+      loop = retrying_thread(43, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+
+      claude_turn([{:thinking, "Look it up."}, {:tool_use, "toolu_1", "look_up", %{}}], [])
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Failed{effects?: false, messages: [_, _, _]} = failed}
+
+      retry = retry!(loop, "m1", turn)
+      claude_turn_seen([{:thinking, "Found it."}, {:text, "It shipped."}])
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+
+      # The retry read the lookup, and did not look it up again.
+      assert_received {:request, [_message, _lookup, %ToolResultMessage{}, _closed]}
+
+      retry_id = retry.id
+      assert_received {:run_finished, %AgentRun{id: ^retry_id}, %Result.Completed{} = completed}
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+      # Each attempt's messages, stored in order: the lookup once, its
+      # result once, and the answer.
+      history = host_history("Where is my order?", [failed, completed])
+      assert [_lookup] = tool_uses(history)
+
+      assert [_result] =
+               for(%ToolResultMessage{} = m <- Enum.map(history, &Message.from_map/1), do: m)
+
+      next_turn!(loop, history)
+    end
+
+    test "a retry the deploy drains continues again from its checkpoint, and its result " <>
+           "still holds only its own steps" do
+      loop = retrying_thread(44, "test_thread_assistant")
+      turn = start_turn(loop, "m1", "Where is my order?")
+
+      claude_turn(
+        [{:thinking, "Reply."}, {:tool_use, "toolu_1", "send_email", %{"body" => "Shipped."}}],
+        []
+      )
+
+      claude_turn([], api_errors: [500])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received {:sent, "Shipped."}
+      assert_received {:run_finished, %AgentRun{}, %Result.Failed{} = failed}
+
+      # The retry looks the order up, then the deploy drains it as the
+      # model answers.
+      retry = retry!(loop, "m1", turn)
+      claude_turn([{:thinking, "Check."}, {:tool_use, "toolu_2", "look_up", %{}}], [])
+
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+        [{:text_delta, "It sh"}, {:signal, {:clementine, :drain}}]
+      end)
+
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      assert %AgentRun{status: "queued", suspension: %{}} = Runs.get(retry.id)
+
+      # A live node continues it from the checkpoint.
+      claude_turn([{:thinking, "Done."}, {:text, "It shipped, and I emailed you."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => retry.id})
+      refute_received {:sent, _again}
+
+      retry_id = retry.id
+      assert_received {:run_finished, %AgentRun{id: ^retry_id}, %Result.Completed{} = completed}
+
+      assert [
+               %AssistantMessage{content: [_, %Content.ToolUse{id: "toolu_2"}]},
+               %ToolResultMessage{},
+               %AssistantMessage{}
+             ] = completed.messages
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      history = host_history("Where is my order?", [failed, completed])
+      assert ["send_email", "look_up"] = Enum.map(tool_uses(history), & &1.name)
+      next_turn!(loop, history)
     end
   end
 
@@ -731,14 +1004,49 @@ defmodule Clementine.Runs.ThreadTest do
     )
   end
 
-  # An email thread: a failed turn is retried, when a retry may be.
+  # An email thread under the default policy: a failed turn is retried,
+  # when a retry may be.
   defp retrying_thread(conversation, agent \\ "test_thread_mailer") do
     {:ok, loop} =
-      Runs.start_loop(Thread, %{"agent" => agent, "on_failure" => "retry"},
-        subject: {"conversation", conversation}
-      )
+      Runs.start_loop(Thread, %{"agent" => agent}, subject: {"conversation", conversation})
 
     loop
+  end
+
+  # The thread hears the failed turn, waits out the delay, and starts its
+  # retry under the same tag: a new row, queued.
+  defp retry!(loop, id, first) do
+    assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+    assert state(loop)["turn"]["phase"] == "retry_wait"
+
+    [timer] = all_enqueued(worker: TimerWorker, args: %{"run_id" => loop.id})
+    assert :ok = perform(timer)
+    assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+
+    assert {:ok, %AgentRun{status: "queued"} = retry} = Runs.child(loop.id, {:turn, id})
+    assert retry.id != first.id
+    retry
+  end
+
+  # The thread as a host stores it: the user's message, then each run's
+  # messages in the order the runs ended, through JSON.
+  defp host_history(prompt, results) do
+    Enum.map([UserMessage.new(prompt) | Enum.flat_map(results, & &1.messages)], &stored/1)
+  end
+
+  defp tool_uses(history) do
+    for %AssistantMessage{} = message <- Enum.map(history, &Message.from_map/1),
+        %Content.ToolUse{} = use <- message.content,
+        do: use
+  end
+
+  # The next message's turn replays the stored thread under the strict
+  # fake, and answers.
+  defp next_turn!(loop, history) do
+    second = start_turn(loop, "m2", "Thanks.", %{"history" => history})
+    claude_turn([{:text, "You're welcome."}], [])
+    assert :ok = perform_job(Worker, %{"run_id" => second.id})
+    assert %AgentRun{status: "completed"} = Runs.get(second.id)
   end
 
   # A Delegator turn that asks Sender, whose run sends and answers: the
@@ -787,6 +1095,16 @@ defmodule Clementine.Runs.ThreadTest do
   defp claude_turn(script, fake_opts) do
     expect(Clementine.LLM.MockClient, :stream, fn model, system, messages, tools, opts ->
       Fake.stream(model, system, messages, tools, opts, script, fake_opts)
+    end)
+  end
+
+  # claude_turn/2, telling the test the request's messages.
+  defp claude_turn_seen(script) do
+    test = self()
+
+    expect(Clementine.LLM.MockClient, :stream, fn model, system, messages, tools, opts ->
+      send(test, {:request, messages})
+      Fake.stream(model, system, messages, tools, opts, script, [])
     end)
   end
 
