@@ -128,9 +128,11 @@ defmodule Clementine.Models.CheckTest do
 
         assert %{status: :failed, reason: reason} = Check.check(:anthropic)
 
+        # Refused where every request resolves it (`Platform.resolve_credential/1`).
         assert reason ==
-                 "config :clementine, :platforms, anthropic: [api_key: ...]: the key has " <>
-                   "non-printable characters"
+                 "config :clementine, :platforms, anthropic: [api_key: ...] has non-printable " <>
+                   "characters: a credential is printable ASCII with no spaces once its ends " <>
+                   "are trimmed"
       end
     end
 

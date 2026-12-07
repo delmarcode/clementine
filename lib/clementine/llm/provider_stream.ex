@@ -1,25 +1,33 @@
 defmodule Clementine.LLM.ProviderStream do
   @moduledoc false
 
-  alias Clementine.LLM.Error
+  alias Clementine.LLM.{Error, Transport}
 
   @idle_timeout 300_000
 
   # `parser` is a parser module, which starts from its `new/0`, or
   # `{module, state}` for a parser that needs more than that to start. A
-  # retried request starts it over from the same state. `idle_timeout` is
-  # how long the stream waits for the provider's next chunk.
-  def new(parser, request_fun, idle_timeout \\ @idle_timeout)
-      when is_function(request_fun, 2) do
+  # retried request starts it over from the same state. Options:
+  #
+  # - `idle_timeout:` how long the stream waits for the provider's next
+  #   chunk.
+  # - `secrets:` the credential values the request carries
+  #   (`Clementine.LLM.Transport.secrets/1`). Every error the stream
+  #   emits, the request's and the provider's stream's alike, is made
+  #   safe with them (`Transport.failure/2`) before it leaves.
+  def new(parser, request_fun, opts \\ []) when is_function(request_fun, 2) do
     {parser_module, initial} =
       case parser do
         {module, state} when is_atom(module) -> {module, state}
         module when is_atom(module) -> {module, module.new()}
       end
 
+    idle_timeout = Keyword.get(opts, :idle_timeout, @idle_timeout)
+    secrets = Keyword.get(opts, :secrets, [])
+
     Stream.resource(
       fn -> start(initial, request_fun) end,
-      &receive_chunk(&1, parser_module, initial, idle_timeout),
+      &receive_chunk(&1, parser_module, initial, idle_timeout, secrets),
       &cleanup/1
     )
   end
@@ -46,11 +54,11 @@ defmodule Clementine.LLM.ProviderStream do
       send(parent, {ref, {:error, Error.normalize_exception(kind, reason)}})
   end
 
-  defp receive_chunk({ref, pid, parser}, parser_module, initial, idle_timeout) do
+  defp receive_chunk({ref, pid, parser}, parser_module, initial, idle_timeout, secrets) do
     receive do
       {^ref, {:data, data}} ->
         {events, new_parser} = parser_module.parse(parser, data)
-        {events, {ref, pid, new_parser}}
+        {Enum.map(events, &safe(&1, secrets)), {ref, pid, new_parser}}
 
       {^ref, :retry_reset} ->
         {[], {ref, pid, initial}}
@@ -59,7 +67,7 @@ defmodule Clementine.LLM.ProviderStream do
         {:halt, :done}
 
       {^ref, {:error, reason}} ->
-        {[{:error, reason}], {:halting, pid}}
+        {[{:error, Transport.failure(reason, secrets)}], {:halting, pid}}
 
       # Runner-directed signals (lease lost, drain, cancel push) must be able
       # to interrupt a blocked stream consumer; halting kills the request
@@ -77,9 +85,12 @@ defmodule Clementine.LLM.ProviderStream do
     end
   end
 
-  defp receive_chunk({:halting, pid}, _parser_module, _initial, _idle_timeout) do
+  defp receive_chunk({:halting, pid}, _parser_module, _initial, _idle_timeout, _secrets) do
     {:halt, {:halting, pid}}
   end
+
+  defp safe({:error, reason}, secrets), do: {:error, Transport.failure(reason, secrets)}
+  defp safe(event, _secrets), do: event
 
   defp cleanup({_ref, pid, _parser}), do: stop(pid)
   defp cleanup({:halting, pid}), do: stop(pid)

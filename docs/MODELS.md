@@ -437,6 +437,29 @@ keys these replaced (`anthropic_api_key`, `anthropic_base_url`,
 `openai_api_key`, `bedrock_region`, `vertex_access_token`, ...) fail
 boot, naming their place under `:platforms`.
 
+**No error carries a credential**, whatever its shape or malformation:
+not `Clementine.Error`'s `message` or `raw`, the stored
+`agent_runs.error`, a log line, or telemetry metadata.
+
+- A credential is checked each time a request resolves it. Whitespace
+  at its ends is trimmed, so a secret file's trailing newline (a
+  Kubernetes secret made with `--from-file`) is no part of the key.
+  What is left must be printable ASCII with no spaces; anything else (a
+  control character, a line break inside it, a non-ASCII character)
+  fails the request with an error that names the platform and where the
+  value came from, never the value.
+- A transport failure is named by its reason's atom
+  (`Request failed: :econnrefused`, `raw: {:request_failed,
+  :econnrefused}`), never by a transport exception's message, which can
+  quote a header's value.
+- Every credential the request sent is scrubbed (`**redacted**`) from
+  the provider's answer before it becomes the error: an error body, a
+  stream's error event, a malformed chunk.
+- No provider request follows a redirect: Req carries `x-api-key` and
+  `api-key` to a new host. A 3xx is the request's answer, a
+  non-retryable error saying so, and a `base_url:` proxy must answer in
+  place.
+
 **Not built.** Bedrock and Foundry are reached with bearer credentials
 only: AWS SigV4 signing, Bedrock's InvokeModel and Converse APIs (and
 their ARN-versioned ids), and IAM role assumption are not built, so
@@ -535,9 +558,9 @@ the Chat Completions platforms have no Models API it reads, so an app
 that reaches Claude only through one of them gets a note that nothing
 was compared, and exit 0. An `api_key:` that gives no usable key (an
 unset variable, a function that raises, throws, or returns no string)
-fails its vendor, as a request would. A key is trimmed (a secret file's
-trailing newline), and one that still holds anything but printable
-ASCII is refused as "the key has non-printable characters". No output,
+fails its vendor, as a request would. A key is trimmed and checked as
+every request checks it ([Platforms and credentials](#platforms-and-credentials)),
+and one with non-printable characters is refused, never sent. No output,
 text or JSON, carries a key, a credential function's arguments, or what
 it raised, and no redirect is followed.
 

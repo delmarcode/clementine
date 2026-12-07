@@ -56,7 +56,7 @@ defmodule Clementine.LLM.ChatCompletions do
   @behaviour Clementine.LLM.ClientBehaviour
 
   alias Clementine.{Model, Platform}
-  alias Clementine.LLM.{Cache, Policy, ProviderUsage}
+  alias Clementine.LLM.{Cache, Policy, ProviderUsage, Transport}
   alias Clementine.LLM.ChatCompletions.{Messages, Tools}
   alias Clementine.LLM.ChatCompletionsStreamParser
   alias Clementine.LLM.ProviderStream
@@ -77,14 +77,16 @@ defmodule Clementine.LLM.ChatCompletions do
     retry_opts = Application.get_env(:clementine, :retry, [])
     max_attempts = Keyword.get(retry_opts, :max_attempts, 3)
 
-    case do_call_with_retry(url, body, headers, max_attempts, 1) do
+    case Transport.safely(headers, fn ->
+           do_call_with_retry(url, body, headers, max_attempts, 1)
+         end) do
       {:ok, resp_body} -> {:ok, parse_response(resp_body, usage_meta(resolved))}
       error -> error
     end
   end
 
   defp do_call_with_retry(url, body, headers, max_attempts, attempt) do
-    case Req.post(url, json: body, headers: headers, receive_timeout: 120_000) do
+    case Transport.post(url, headers, json: body, receive_timeout: 120_000) do
       {:ok, %{status: 200, body: resp_body}} ->
         {:ok, resp_body}
 
@@ -128,9 +130,11 @@ defmodule Clementine.LLM.ChatCompletions do
 
     parser = ChatCompletionsStreamParser.new(usage_meta(resolved))
 
-    ProviderStream.new({ChatCompletionsStreamParser, parser}, fn parent, ref ->
-      do_stream_request(url, body, headers, parent, ref, budget_ends)
-    end)
+    ProviderStream.new(
+      {ChatCompletionsStreamParser, parser},
+      fn parent, ref -> do_stream_request(url, body, headers, parent, ref, budget_ends) end,
+      secrets: Transport.secrets(headers)
+    )
   end
 
   defp do_stream_request(url, body, headers, parent, ref, budget_ends) do
@@ -149,9 +153,8 @@ defmodule Clementine.LLM.ChatCompletions do
     end
 
     result =
-      Req.post(url,
+      Transport.post(url, headers,
         json: body,
-        headers: headers,
         into: callback,
         decode_body: false,
         receive_timeout: remaining_budget(budget_ends)

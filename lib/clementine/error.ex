@@ -145,7 +145,9 @@ defmodule Clementine.Error do
   Normalizes any error reason the engine can produce.
 
   Accepts the provider-boundary shapes (`{:api_error, status, body}`,
-  `{:request_failed, reason}`, `{:llm_exception, info}`, and
+  `{:request_failed, reason}` (named by its reason's atom,
+  `:econnrefused`, never a transport exception's message),
+  `{:llm_exception, info}`, and
   `{:stream_timeout, ms}` for a stream that stalled, a retryable
   `:timeout`), the error event Anthropic's stream sends mid-turn
   (`%{"type" => "overloaded_error", "message" => ...}`), engine atoms
@@ -171,7 +173,12 @@ defmodule Clementine.Error do
     }
   end
 
+  # A request failure is named by an atom: a transport exception's
+  # message, or its reason in full, can quote a header's value (Mint's
+  # `{:invalid_header_value, name, value}`), which can be the credential.
   def normalize({:request_failed, reason}, provider) do
+    reason = Clementine.LLM.Transport.reason_name(reason)
+
     %__MODULE__{
       kind: :provider,
       code: :network,
@@ -248,13 +255,25 @@ defmodule Clementine.Error do
     }
   end
 
-  @doc "Normalizes a rescued exception or a caught exit/throw."
+  @doc """
+  Normalizes a rescued exception or a caught exit/throw. A transport
+  exception (Req's or Mint's) is named by its reason's atom, never its
+  message, which can quote a header's value.
+  """
   @spec from_exception(:error | :exit | :throw, term(), Exception.stacktrace()) :: t()
   def from_exception(:error, exception, stacktrace) when is_exception(exception) do
+    {exception, message} =
+      if Clementine.LLM.Transport.transport_exception?(exception) do
+        safe = Clementine.LLM.Transport.safe_exception(exception)
+        {safe, "#{inspect(safe.__struct__)}: #{safe.reason}"}
+      else
+        {exception, Exception.message(exception)}
+      end
+
     %__MODULE__{
       kind: :runtime,
       code: :exception,
-      message: Exception.message(exception),
+      message: message,
       retryable?: false,
       raw: {:error, exception, stacktrace}
     }
@@ -291,6 +310,13 @@ defmodule Clementine.Error do
   defp classify_status(status) when status in 400..499, do: {:invalid_request, false}
   defp classify_status(status) when status in 500..599, do: {:provider_unavailable, true}
   defp classify_status(_status), do: {:unknown, false}
+
+  # Every provider request is sent with redirects off
+  # (`Clementine.LLM.Transport`), so a 3xx is its answer.
+  defp api_message(_body, status) when status in 300..399 do
+    "HTTP #{status}: the endpoint answered with a redirect, which Clementine does not follow " <>
+      "(a provider's API does not redirect; check the platform's base_url:)"
+  end
 
   defp api_message(%{"error" => %{"message" => message}}, _status) when is_binary(message) do
     message

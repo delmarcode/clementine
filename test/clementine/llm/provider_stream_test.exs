@@ -126,7 +126,7 @@ defmodule Clementine.LLM.ProviderStreamTest do
           send(test, {:worker, self()})
           Process.sleep(:infinity)
         end,
-        20
+        idle_timeout: 20
       )
 
     assert [{:error, {:stream_timeout, 20} = reason}] = Enum.to_list(stream)
