@@ -61,8 +61,8 @@ defmodule Clementine.Loop.InboxCodec do
   projection glue's door, where only the child row's `tag_key` exists.
 
   A completed child's result travels as its `output`, `stop_reason`, and
-  `usage` only, and a failed one's as its `error`, `effects?`, and
-  `usage`, without the steps it kept:
+  `usage` only, a failed one's as its `error`, `effects?`, and `usage`,
+  and a cancelled or interrupted one's without the steps it kept:
   every path into an inbox (the child's own terminal, the reaper's
   synthesized completion, the in-memory loop) comes through here, so a
   controller sees one shape whichever delivered it, and an inbox row
@@ -80,7 +80,11 @@ defmodule Clementine.Loop.InboxCodec do
   defp summary(%Result.Failed{error: error, effects?: effects?, usage: usage}),
     do: %Result.Failed{error: error, effects?: effects?, usage: usage}
 
-  defp summary(result), do: result
+  defp summary(%Result.Cancelled{reason: reason, usage: usage}),
+    do: %Result.Cancelled{reason: reason, usage: usage}
+
+  defp summary(%Result.Interrupted{reason: reason, effects?: effects?, usage: usage}),
+    do: %Result.Interrupted{reason: reason, effects?: effects?, usage: usage}
 
   @doc """
   The replay-stable dedup key for a child's completion append:

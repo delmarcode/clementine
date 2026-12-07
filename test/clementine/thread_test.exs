@@ -20,21 +20,21 @@ defmodule Clementine.ThreadTest do
 
   setup :verify_on_exit!
 
-  defmodule DrainTool do
+  defmodule HangingSend do
     @moduledoc false
-    # An effectful tool that tells the run's process to drain, mid-run:
-    # the one way a script-path child ends Interrupted (the runner's
-    # drain-with-effects path), since no reaper runs here.
+    # An effectful tool the node drains under while it runs: it tells the
+    # run's process to drain, then never answers, so the drain kills it
+    # and what it did is unknown.
     use Clementine.Tool,
-      name: "drain",
-      description: "Drains the node.",
+      name: "hanging_send",
+      description: "Sends, slowly.",
       retry: :unsafe,
       parameters: []
 
     @impl true
     def run(_args, _context) do
       send(Process.whereis(:clementine_thread_test), {:clementine, :drain})
-      {:ok, "draining"}
+      Process.sleep(:infinity)
     end
   end
 
@@ -204,19 +204,51 @@ defmodule Clementine.ThreadTest do
       :ok
     end
 
-    # The script path's one interrupted end is a drain with effects; a
-    # turn with none is retried (handle/2 below).
-    test "an interrupted turn whose run had effects is over: running it again would repeat them" do
+    # A drain after the turn's effectful batch settled is not an end: the
+    # run continues from what it settled, in the same turn, and answers.
+    test "a turn drained after an effect continues from its steps and answers, with no retry" do
+      expect_tool_call("tu_1", "send_reply")
       expect_drain()
+      expect_answer("one, after the drain")
       expect_answer("two")
 
       run_thread(
         %{"agent" => "chat"},
         [message("m1", "one"), message("m2", "two")],
-        tools: [DrainTool]
+        tools: [SendReply]
       )
 
       assert spawns() == [{{:turn, "m1"}, "one"}, {{:turn, "m2"}, "two"}]
+
+      # One send: the continuation's request ended with its result, not a
+      # second prompt; the next turn's with its own message.
+      assert_received :reply_sent
+      refute_received :reply_sent
+
+      assert [[%Clementine.LLM.Message.Content.ToolResult{content: "sent"}], "two"] =
+               prompts_seen()
+    end
+
+    # A drain that kills a call that may have acted ends the turn
+    # Interrupted: the thread does not run it again, since a re-run
+    # cannot see what the killed call did.
+    test "a turn whose drain killed an effectful call is over, and the next message is answered" do
+      expect_tool_call("tu_1", "send_reply")
+      expect_tool_call("tu_2", "hanging_send")
+      expect_answer("two")
+
+      run_thread(
+        %{"agent" => "chat"},
+        [message("m1", "one"), message("m2", "two")],
+        tools: [SendReply, HangingSend]
+      )
+
+      assert_received :reply_sent
+      assert spawns() == [{{:turn, "m1"}, "one"}, {{:turn, "m2"}, "two"}]
+
+      # The one answer went to the second message: the first turn neither
+      # continued nor ran again.
+      assert prompts_seen() == ["two"]
     end
   end
 
@@ -487,6 +519,18 @@ defmodule Clementine.ThreadTest do
 
   ## The model
 
+  defp expect_tool_call(id, name) do
+    expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+      [
+        {:tool_use_start, id, name},
+        {:input_json_delta, id, "{}"},
+        {:content_block_stop, 0},
+        {:message_delta, %{"stop_reason" => "tool_use"},
+         %{"input_tokens" => 5, "output_tokens" => 2}}
+      ]
+    end)
+  end
+
   defp expect_answer(text) do
     test = self()
 
@@ -538,18 +582,11 @@ defmodule Clementine.ThreadTest do
     end)
   end
 
-  # The model calls the drain tool, whose effect is the drain signal; the
-  # boundary after it finds the signal, and the effects already marked
-  # make the drain an Interrupted end rather than a requeue.
+  # The drain lands while the model answers, after the turn's batch
+  # settled: the provider stream surfaces it and the gather unwinds.
   defp expect_drain do
     expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
-      [
-        {:tool_use_start, "tu_drain", "drain"},
-        {:input_json_delta, "tu_drain", "{}"},
-        {:content_block_stop, 0},
-        {:message_delta, %{"stop_reason" => "tool_use"},
-         %{"input_tokens" => 5, "output_tokens" => 2}}
-      ]
+      [{:text_delta, "par"}, {:signal, {:clementine, :drain}}]
     end)
   end
 end

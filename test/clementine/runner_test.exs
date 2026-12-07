@@ -458,16 +458,42 @@ defmodule Clementine.RunnerTest do
                execute(build_run(ref), store)
     end
 
-    test "matrix row 13: drain with the fence set interrupts immediately and labeled",
+    test "matrix row 13: drain with the fence set requeues from a checkpoint, and the run continues",
          %{store: store, ref: ref} do
-      MemoryLifecycle.seed_queued(store, ref, effects?: true)
-      send(self(), {:clementine, :drain})
+      MemoryLifecycle.seed_queued(store, ref)
+      expect_stream(tool_events("tu_1", "echo", %{"message" => "sent"}))
 
-      assert {:finished, %Facts{status: :interrupted} = facts} = execute(build_run(ref), store)
-      assert facts.interrupt.code == :drain
+      # The drain lands in the next model call, after the effectful batch
+      # settled.
+      expect_stream([{:text_delta, "par"}, {:signal, {:clementine, :drain}}])
 
-      assert [{^ref, %Result.Interrupted{reason: %InterruptReason{code: :drain}}}] =
+      assert {:finished,
+              %Facts{
+                status: :queued,
+                effects?: true,
+                suspension: %Suspension{checkpoint: checkpoint},
+                resume: %{payload: :elapsed}
+              }} = execute(build_run(ref, tools: [Echo]), store)
+
+      # The checkpoint holds the settled batch, nothing past it.
+      assert [%UserMessage{}, %AssistantMessage{}, %ToolResultMessage{}] = checkpoint.messages
+      assert checkpoint.pending == nil
+      assert MemoryLifecycle.projections(store) == []
+
+      # The next claim continues from it: the model answers after the
+      # tool result, and the echo does not run again.
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, messages, _tools, _opts ->
+        assert [_prompt, _turn, %ToolResultMessage{}] = messages
+        text_events("Survived")
+      end)
+
+      assert {:finished, %Facts{status: :completed, epoch: 2}} =
+               execute(build_run(ref, tools: [Echo]), store)
+
+      assert [{^ref, %Result.Completed{output: "Survived", messages: messages}}] =
                MemoryLifecycle.projections(store)
+
+      assert [%AssistantMessage{}, %ToolResultMessage{}, %AssistantMessage{}] = messages
     end
 
     test "matrix row 13: a drain signal aborts an in-flight tool batch",
@@ -828,7 +854,7 @@ defmodule Clementine.RunnerTest do
         end
 
         wait_until.(wait_until, 100)
-        {:cancelled, :done_observing}
+        {:cancelled, Result.cancelled(:done_observing)}
       end
 
       assert {:finished, %Facts{status: :cancelled}} =

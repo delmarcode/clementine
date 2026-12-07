@@ -839,7 +839,7 @@ defmodule Clementine.Runs.DelegationTest do
   end
 
   describe "a resumed parent" do
-    test "drained before its effects requeues, and resumes again with the same answers" do
+    test "drained before its effects requeues from what it settled, its child's answer included" do
       parent_id = park!([ask("tu_1", "test_echo", "Say it.")])
       [echo] = children(parent_id)
       expect_turn(text_events("Said."))
@@ -857,13 +857,22 @@ defmodule Clementine.Runs.DelegationTest do
 
       assert :ok = perform!(parent_id)
 
-      # Requeued, not ended: the suspension and the answers stay for the next claim.
-      assert %{status: :queued, epoch: 2, resume: %{payload: {:delegated, _}}, suspension: %{}} =
-               facts(parent_id)
+      # Requeued, not ended: a checkpoint of what it settled, the child's
+      # answer to tu_1 included, for the next claim to continue from.
+      assert %{
+               status: :queued,
+               epoch: 2,
+               resume: %{payload: :elapsed},
+               suspension: %{checkpoint: %{pending: nil, messages: messages}}
+             } = facts(parent_id)
+
+      assert %Clementine.LLM.Message.ToolResultMessage{
+               content: [%{tool_use_id: "tu_1", content: "Said."}]
+             } = List.last(messages)
 
       assert [_echo] = children(parent_id)
 
-      # The next node resumes it from the same checkpoint.
+      # The next node continues from it: no child starts again.
       expect_reply("Said it.")
       assert :ok = perform!(parent_id)
       assert_received {:read, [{"tu_1", "Said.", false}]}

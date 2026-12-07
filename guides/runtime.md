@@ -266,12 +266,22 @@ says so; a run that did nothing at all fails:
   ends the exchange, as an empty final turn does: `History.window/2`
   and an app's trim keep it, the next prompt replays valid on every
   provider, and no provider is sent it as an empty message.
+- So does a cancelled or interrupted run: `Result.Cancelled`'s and
+  `Result.Interrupted`'s `messages` are the steps it settled, in the
+  same shape. A cancel that lands while tools run lets every tool that
+  may act run out, so the batch it lands in is kept, a `retry: :safe`
+  call it killed and a call that never started reading as error
+  results that say so. Store them in `run_finished/2` like a failed
+  turn's: whatever ended the turn, store `result.messages`. The
+  reaper's interrupt carries `[]`: the steps lived in the process that
+  died (its trace keeps what its fidelity allows).
 - Keep the user's message that drew a refusal in the thread too: it is
   what the user said, and two user messages in a row are valid on
   every provider.
 - Store the user's message when it arrives, and from `run_finished/2`
-  only the turn's `messages` (a completed turn's, and a failed turn's
-  kept steps); `history/1` reads what came before the turn's message.
+  only the turn's `messages` (a completed turn's, and the kept steps of
+  a failed, cancelled, or interrupted one); `history/1` reads what came
+  before the turn's message.
   Storing the prompt at the turn's end (`[input_message | messages]`)
   stores a retried turn's prompt twice, since a thread's `"retry"` ends
   the same turn again, and never stores an interrupted or cancelled
@@ -381,8 +391,8 @@ agent's delegates are left out.
   and each `delegate` call settles with its child's output: text as is,
   anything else (a map from `output_schema:`) JSON-encoded. A child that
   failed, was cancelled, or was interrupted settles as an error the model
-  reads. A parent resumed and then drained before any effect requeues
-  and resumes again with the same answers.
+  reads. A parent resumed and then drained continues, like any drained
+  run, from what it settled, its children's answers included.
 - **Lanes and cycles.** A child is a task on the parent's subject. A
   turn agent is never a delegate: the call is refused at once. A
   delegate with an active task on the subject, the parent itself or a
@@ -890,13 +900,18 @@ a sweep, a burst that outgrows the queue, the reaper, and the drain.
   spends waiting in a busy queue does not count, so a burst bigger than
   the queue's limit waits rather than being interrupted. A waiting run is
   never reaped. Sweeps on several nodes need no coordination.
-- **Drain.** At shutdown, runs that have not touched the world are
-  requeued for the next node, and the rest finish `interrupted`. Give
-  them time with Oban's `shutdown_grace_period` and keep the platform's
-  termination grace above it.
+- **Drain.** At shutdown, each run is requeued for the next node with a
+  checkpoint of the steps it settled, as a park stores one, and the
+  next claim continues from it: no step runs twice, so a run that has
+  acted continues too, and its turn still answers. Only a run whose
+  drain killed a call that may have acted (a tool not `retry: :safe`,
+  stopped while it ran, its outcome unknown) finishes `interrupted`,
+  with the steps before that batch; its trace records the killed call.
+  Give runs time with Oban's `shutdown_grace_period`, and keep the
+  platform's termination grace above it, so fewer drains land mid-call.
 - **Retries.** None (`max_attempts: 1`): a failed or interrupted run may
-  already have acted. The reaper interrupts; only the drain requeues, and
-  only runs that have not touched the world.
+  already have acted. The reaper interrupts; only the drain requeues,
+  from what the run settled.
 
 ## Moving from a copied runtime
 

@@ -115,25 +115,64 @@ defmodule Clementine.Result do
     `%{"code" => "loop_cascade", "loop_id" => id}` when its loop's own end
     did. Hosts read it from the result; nothing else decodes it. Outside
     the runtime it is whatever the caller passed as the cancel reason.
-    """
-    defstruct reason: nil, usage: %Clementine.Usage{}
 
-    @type t :: %__MODULE__{reason: term(), usage: Clementine.Usage.t()}
+    `messages` are the steps the run settled before the cancel stopped
+    it, as on `Clementine.Result.Failed`, so a host stores them the same
+    way and the next turn sees what ran (an email sent before the user
+    pressed stop). A cancel that lands while tools run lets every tool
+    that may act run out (`Clementine.ToolRunner`'s kill policy), so the
+    batch it lands in is kept: a `retry: :safe` call it killed, and a
+    call that never started, each read as an error result saying so,
+    since neither acted. `messages` is `[]` when no step settled, and
+    for a run its control plane cancelled with no runner holding it (a
+    queued run, or one parked waiting). `input_message` is the run's
+    prompt, as on `Failed`.
+    """
+    defstruct reason: nil, input_message: nil, messages: [], usage: %Clementine.Usage{}
+
+    @type t :: %__MODULE__{
+            reason: term(),
+            input_message: Clementine.LLM.Message.message() | nil,
+            messages: [Clementine.LLM.Message.message()],
+            usage: Clementine.Usage.t()
+          }
   end
 
   defmodule Interrupted do
     @moduledoc """
     Execution infrastructure stopped before a terminal result.
 
-    `effects?` is the run's effect fence, as on `Clementine.Result.Failed`:
-    a drain interrupts a run only when it had effects (it requeues one
-    without), and the reaper interrupts a dead node's run either way.
+    A drain does not end a run whose settled steps show every call it
+    made: the runner requeues it to continue from them on a live node
+    (a checkpoint, as a park stores one), so it repeats nothing and
+    still answers. A drain interrupts a run only when it killed a call
+    that may have acted (a tool not declared `retry: :safe`, stopped
+    while it ran), whose outcome is unknown. The reaper interrupts a
+    dead node's run whatever it did.
+
+    `messages` are the steps the run settled, as on
+    `Clementine.Result.Failed`: on a drain, every batch before the one it
+    cut, closed by an assistant message of no content. The killed call
+    is not in them, since nothing says what it did; the run's trace
+    records it with `"killed" => true` (`Clementine.Trace`). The reaper's
+    interrupt carries `[]`: the steps lived in the process that died.
+    `input_message` is the run's prompt, as on `Failed`, and nil on the
+    reaper's.
+
+    `effects?` is the run's effect fence, as on `Clementine.Result.Failed`.
+    A drain's interrupt always has it set.
     """
     @enforce_keys [:reason]
-    defstruct reason: nil, effects?: nil, usage: %Clementine.Usage{}
+    defstruct reason: nil,
+              input_message: nil,
+              messages: [],
+              effects?: nil,
+              usage: %Clementine.Usage{}
 
     @type t :: %__MODULE__{
             reason: Clementine.InterruptReason.t(),
+            input_message: Clementine.LLM.Message.message() | nil,
+            messages: [Clementine.LLM.Message.message()],
             effects?: boolean() | nil,
             usage: Clementine.Usage.t()
           }

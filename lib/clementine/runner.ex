@@ -192,8 +192,8 @@ defmodule Clementine.Runner do
   # The rollout's closed return set, every branch — plus the defensive
   # catch-all: a contract violation from a buggy rollout must become
   # finish(failed), never a CaseClauseError that turns into a two-minute
-  # reaped mystery. Results the rollout could not carry usage on (cancel,
-  # error, drain-interrupt) get the stamper's accumulated approximation.
+  # reaped mystery. Results that end a run early (a cancel, a failure, a
+  # drain's interrupt) get the stamper's accumulated approximation.
   # A raise arrives as a bare error (the rescue in run_leased/3), its
   # completed steps gone with the process state that held them. Every
   # write that ends or parks the run carries the trace entries the
@@ -206,11 +206,14 @@ defmodule Clementine.Runner do
       {:suspend, %Suspension.Request{} = request} ->
         suspend(lease, request, stamper, recorder)
 
-      {:cancelled, reason} ->
-        finish(lease, Result.cancelled(reason, Stamper.usage(stamper)), recorder)
+      {:cancelled, %Result.Cancelled{} = result} ->
+        finish(lease, %{result | usage: Stamper.usage(stamper)}, recorder)
 
-      :drained ->
-        requeue(lease, stamper, recorder)
+      {:drained, %Suspension.Request{} = checkpoint} ->
+        requeue(lease, checkpoint, stamper, recorder)
+
+      {:drained, %Result.Interrupted{} = result} ->
+        finish(lease, %{result | usage: Stamper.usage(stamper)}, recorder)
 
       # Usage as for any failure, the stamper's: it counts from a resumed
       # run's checkpoint even when the failure was restoring it.
@@ -283,25 +286,23 @@ defmodule Clementine.Runner do
     end
   end
 
-  # Drain resolution: requeue when nothing external happened — the run
-  # silently survives the deploy — else the one sanctioned runner-side
-  # interrupt, an immediate labeled outcome instead of a reaped mystery.
-  # The requeue carries the trace of what this execution did: the run
-  # starts again from its prompt under a new epoch, and what it read here
-  # stays on the record.
-  defp requeue(lease, stamper, recorder) do
-    case Protocol.requeue(lease, :drain, trace: Recorder.pending(recorder)) do
-      {:ok, facts} ->
-        {:finished, facts}
-
-      {:error, :effects_present} ->
-        finish(lease, Result.interrupted(:drain, Stamper.usage(stamper)), recorder)
-
-      {:error, :lost_lease} ->
-        {:discard, :lost_lease}
-
-      {:error, reason} ->
-        {:error, reason}
+  # Drain resolution: the run survives the deploy. The rollout settled
+  # everything it did into a checkpoint, and the requeue stores it, so
+  # the next claim continues from it on a live node: no step runs twice,
+  # whatever the effect fence says. (A drain that killed a call that may
+  # have acted never gets here: the rollout ends it Interrupted, the one
+  # sanctioned runner-side interrupt.) The requeue carries the trace of
+  # what this execution did, and the stamper's cursor, so the events the
+  # continuation emits number on from this execution's.
+  defp requeue(lease, checkpoint, stamper, recorder) do
+    case Protocol.requeue(lease, :drain,
+           trace: Recorder.pending(recorder),
+           checkpoint: checkpoint,
+           cursor: Stamper.cursor(stamper)
+         ) do
+      {:ok, facts} -> {:finished, facts}
+      {:error, :lost_lease} -> {:discard, :lost_lease}
+      {:error, reason} -> {:error, reason}
     end
   end
 end

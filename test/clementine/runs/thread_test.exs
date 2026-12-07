@@ -41,6 +41,37 @@ defmodule Clementine.Runs.ThreadTest do
     def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
   end
 
+  defmodule SendAndStop do
+    @moduledoc false
+    # An effectful tool whose user presses stop while it sends: it flags
+    # its own run's cancel, then answers. The cancel lets it run out.
+    use Clementine.Tool,
+      name: "send_and_stop",
+      description: "Sends the reply.",
+      parameters: []
+
+    @impl true
+    def run(_args, context) do
+      {:ok, _flagged} = Clementine.Runs.cancel(context.run_id)
+      send(:clementine_runs_test, :sent)
+      {:ok, "sent"}
+    end
+  end
+
+  defmodule StoppedMailer do
+    @moduledoc false
+    # Mailer, with the tool its user stops.
+    use Clementine.Agent,
+      key: "test_thread_stopped_mailer",
+      turn: true,
+      model: "claude-sonnet-5-5",
+      instructions: "Reply by email.",
+      tools: [Clementine.Runs.ThreadTest.SendAndStop]
+
+    @impl true
+    def history(run), do: Enum.map(Map.get(run.metadata, "history", []), &Message.from_map/1)
+  end
+
   defmodule Sender do
     @moduledoc false
     # A task whose one tool has effects: what a turn asks to send.
@@ -245,7 +276,7 @@ defmodule Clementine.Runs.ThreadTest do
       start_supervised!(
         {Clementine,
          repo: TestRepo,
-         agents: [Mailer, Sender, Delegator, Thread],
+         agents: [Mailer, StoppedMailer, Sender, Delegator, Thread],
          host: Clementine.RunsCase.Host}
       )
 
@@ -392,6 +423,145 @@ defmodule Clementine.Runs.ThreadTest do
       assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
       assert state(loop)["turn"] == nil
       assert Runs.turns(loop.id) |> Enum.map(&{&1.tag_id, &1.status}) == [{"m1", "interrupted"}]
+    end
+  end
+
+  describe "a turn stopped after an effect" do
+    @describetag runtime: false
+
+    setup do
+      start_supervised!(
+        {Clementine,
+         repo: TestRepo, agents: [Mailer, StoppedMailer, Thread], host: Clementine.RunsCase.Host}
+      )
+
+      :ok
+    end
+
+    test "a drain after the send continues the turn from its steps: one send, one answer, " <>
+           "and the next turn replays it" do
+      loop = retrying_thread(31)
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+
+      claude_turn(
+        [
+          {:thinking, "I should reply."},
+          {:tool_use, "toolu_1", "echo", %{"message" => "Your order shipped."}}
+        ],
+        []
+      )
+
+      # The deploy drains the node while the model answers after the send.
+      expect(Clementine.LLM.MockClient, :stream, fn _model, _system, _messages, _tools, _opts ->
+        [{:text_delta, "I re"}, {:signal, {:clementine, :drain}}]
+      end)
+
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+
+      # Not an end: the turn is queued again, holding what it settled.
+      assert %AgentRun{status: "queued", effects: true, suspension: %{}} = Runs.get(turn.id)
+      refute_received {:run_finished, %AgentRun{}, _result}
+
+      # A live node continues it: the strict fake sees the send's turn
+      # and result replayed, thinking included, and no second prompt.
+      claude_turn([{:text, "I replied."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Completed{output: "I replied."} = completed}
+
+      assert [
+               %AssistantMessage{content: [%Content.Thinking{}, %Content.ToolUse{id: "toolu_1"}]},
+               %ToolResultMessage{},
+               %AssistantMessage{}
+             ] = completed.messages
+
+      # The thread hears a completed turn, and the next turn replays it.
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+
+      stored =
+        Enum.map([UserMessage.new("Reply to the customer.") | completed.messages], &stored/1)
+
+      second = start_turn(loop, "m2", "Did it go?", %{"history" => stored})
+      claude_turn([{:text, "It went."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => second.id})
+      assert %AgentRun{status: "completed"} = Runs.get(second.id)
+    end
+
+    test "a cancel during the send keeps it: the host stores the steps, and the next turn " <>
+           "replays them" do
+      loop = retrying_thread(32, "test_thread_stopped_mailer")
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+
+      claude_turn(
+        [{:thinking, "I should reply."}, {:tool_use, "toolu_1", "send_and_stop", %{}}],
+        []
+      )
+
+      assert :ok = perform_job(Worker, %{"run_id" => turn.id})
+      assert_received :sent
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id, status: "cancelled"},
+                       %Result.Cancelled{} = cancelled}
+
+      assert [
+               %AssistantMessage{content: [%Content.Thinking{}, %Content.ToolUse{id: "toolu_1"}]},
+               %ToolResultMessage{
+                 content: [%Content.ToolResult{content: "sent", is_error: false}]
+               },
+               %AssistantMessage{content: []}
+             ] = cancelled.messages
+
+      # The thread hears the cancel, never the transcript, and moves on.
+      assert [%{input: %{kind: :completed, result: %Result.Cancelled{messages: []}}}] =
+               Runs.pending(loop.id)
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+
+      stored =
+        Enum.map([UserMessage.new("Reply to the customer.") | cancelled.messages], &stored/1)
+
+      second = start_turn(loop, "m2", "Did it go?", %{"history" => stored})
+      claude_turn([{:text, "It went."}], [])
+      assert :ok = perform_job(Worker, %{"run_id" => second.id})
+      assert %AgentRun{status: "completed"} = Runs.get(second.id)
+    end
+
+    test "a turn reaped after its effect hands over no steps, and is not run again" do
+      loop = retrying_thread(33)
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+      reap!(turn, effects?: true)
+
+      turn_id = turn.id
+
+      # Its steps lived in the process that died.
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Interrupted{effects?: true, messages: []}}
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert state(loop)["turn"] == nil
+      assert Runs.turns(loop.id) |> Enum.map(&{&1.tag_id, &1.status}) == [{"m1", "interrupted"}]
+    end
+
+    test "a turn reaped before any effect is still run again, under the same tag" do
+      loop = retrying_thread(34)
+      turn = start_turn(loop, "m1", "Reply to the customer.")
+      reap!(turn, effects?: false)
+
+      turn_id = turn.id
+
+      assert_received {:run_finished, %AgentRun{id: ^turn_id},
+                       %Result.Interrupted{effects?: false}}
+
+      assert :ok = perform_job(StepWorker, %{"run_id" => loop.id})
+      assert {:ok, %AgentRun{status: "queued"} = again} = Runs.child(loop.id, {:turn, "m1"})
+      assert again.id != turn.id
     end
   end
 
@@ -589,6 +759,20 @@ defmodule Clementine.Runs.ThreadTest do
     # The child's end raised the turn's fence, as it resumed it.
     assert %AgentRun{status: "queued", effects: true} = Runs.get(turn.id)
     turn
+  end
+
+  # The turn's node claims it, maybe raises its fence, and dies: its
+  # heartbeat goes stale, and the reaper's sweep interrupts it.
+  defp reap!(turn, effects?: effects?) do
+    {:ok, lease} = Protocol.claim(Clementine.Runs.Lifecycle, turn.id, executor: "dead")
+    if effects?, do: :ok = Protocol.mark_effects(lease)
+    long_ago = DateTime.add(DateTime.utc_now(), -2, :hour)
+
+    TestRepo.update_all(from(r in AgentRun, where: r.id == ^turn.id),
+      set: [heartbeat_at: long_ago]
+    )
+
+    assert %{interrupted: 1} = Reaper.sweep()
   end
 
   # Sends a message and steps the thread: its turn, queued.

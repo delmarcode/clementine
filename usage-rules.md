@@ -228,10 +228,10 @@ end
 - The conversation is the app's data, in its own table. Store the
   user's message when it arrives, and name it in the turn's metadata
   (`"message_id"`): `history/1` reads what came before it. Store what
-  each turn said in `run_finished/2`, for a `Result.Failed` as for a
-  `Result.Completed`: `result.messages` alone (a failed turn's are the
-  steps it completed, its tool calls and a sent email, and the next
-  turn must see them), after the message it answers. Never append
+  each turn said in `run_finished/2`, whatever ended it: `result.messages`
+  alone (a failed, cancelled, or interrupted turn's are the steps it
+  settled, its tool calls and a sent email, and the next turn must see
+  them), after the message it answers. Never append
   `[input_message | messages]` at the end: a thread's `"retry"` ends
   the same turn twice, so the prompt is stored twice, and an
   interrupted or cancelled turn carries no `input_message`, so its
@@ -718,6 +718,11 @@ use Clementine.Agent, key: "grader", model: "claude-sonnet-5-5", instructions: "
   (`[]` when no step finished). Store them like a completed turn's, or
   the next turn repeats what the tools did; the user's message was
   stored when it arrived, so a retry never stores it twice.
+- A cancelled or interrupted run keeps its settled steps the same way
+  (`messages`); store them too. The reaper's interrupt has none.
+- A drain does not end a run that can go on: it is requeued with a
+  checkpoint of what it settled and continues on the next node. Only a
+  drain that killed a call that may have acted ends it `interrupted`.
 - A thread retries neither a refused, cut-off, or empty turn nor one
   whose tools had effects, whatever `"on_failure"` says.
 

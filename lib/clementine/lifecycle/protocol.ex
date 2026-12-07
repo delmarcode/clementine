@@ -281,27 +281,7 @@ defmodule Clementine.Lifecycle.Protocol do
           | {:error, :lost_lease}
           | {:error, term()}
   def suspend(%Lease{} = lease, %Suspension.Request{} = request, opts \\ []) do
-    token = %ResumeToken{
-      run_ref: lease.run_ref,
-      epoch: lease.epoch,
-      reason_type: Suspension.reason_type(request)
-    }
-
-    checkpoint = %Checkpoint{
-      rollout_id: Keyword.get(opts, :rollout_id, inspect(lease.run_ref)),
-      iteration: request.iteration,
-      messages: request.messages,
-      pending: request.pending,
-      skills: request.skills,
-      usage: request.usage,
-      cursor: Keyword.get(opts, :cursor)
-    }
-
-    # The lowest version that holds it, so code that reads only an older
-    # version can still resume a run that needs nothing newer.
-    checkpoint = %{checkpoint | version: Checkpoint.version_for(checkpoint)}
-
-    suspension = %Suspension{reason: request.reason, checkpoint: checkpoint, token: token}
+    %Suspension{token: token} = suspension = suspension(lease, request, opts)
 
     transition = %Transition{
       op: :suspend,
@@ -331,6 +311,32 @@ defmodule Clementine.Lifecycle.Protocol do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # The suspension a park, or a drain's requeue, stores: the request's
+  # checkpoint, and the token derived from the lease.
+  defp suspension(%Lease{} = lease, %Suspension.Request{} = request, opts) do
+    token = %ResumeToken{
+      run_ref: lease.run_ref,
+      epoch: lease.epoch,
+      reason_type: Suspension.reason_type(request)
+    }
+
+    checkpoint = %Checkpoint{
+      rollout_id: Keyword.get(opts, :rollout_id, inspect(lease.run_ref)),
+      iteration: request.iteration,
+      messages: request.messages,
+      pending: request.pending,
+      skills: request.skills,
+      usage: request.usage,
+      cursor: Keyword.get(opts, :cursor)
+    }
+
+    # The lowest version that holds it, so code that reads only an older
+    # version can still resume a run that needs nothing newer.
+    checkpoint = %{checkpoint | version: Checkpoint.version_for(checkpoint)}
+
+    %Suspension{reason: request.reason, checkpoint: checkpoint, token: token}
   end
 
   defp post_suspend_cancel_check(%Lease{} = lease, token, usage) do
@@ -718,6 +724,14 @@ defmodule Clementine.Lifecycle.Protocol do
   entries the execution has not written, which commit with the requeue.
   `requeue(lifecycle, facts, reason)` and `requeue/4` are the reaper
   flavor.
+
+  `checkpoint:` (a `Clementine.Suspension.Request` with no pending
+  operation) makes the requeue a continuation: the run is stored queued
+  with the checkpoint as its suspension and `:elapsed` as its resume,
+  the facts a park and its resume leave, so the next claim restores the
+  checkpoint instead of starting from the prompt. Nothing that settled
+  runs again, so the effect fence does not refuse it. `cursor:` is the
+  event stamper's position, as for `suspend/3`.
   """
   @spec requeue(Lease.t(), term()) ::
           {:ok, Facts.t()} | {:error, :effects_present | :lost_lease | term()}
@@ -733,7 +747,8 @@ defmodule Clementine.Lifecycle.Protocol do
       {:ok, %Facts{status: :running, epoch: epoch} = facts} when epoch == lease.epoch ->
         do_requeue(lease.lifecycle, facts, reason, lease.ctx,
           trace: Keyword.get(opts, :trace, []),
-          agent_key: lease.agent_key
+          agent_key: lease.agent_key,
+          continuation: continuation(lease, opts)
         )
 
       {:ok, %Facts{}} ->
@@ -768,22 +783,45 @@ defmodule Clementine.Lifecycle.Protocol do
     {:error, {:not_requeueable, facts.status}}
   end
 
-  defp do_requeue(_lifecycle, %Facts{effects?: true}, _reason, _ctx, _opts) do
-    {:error, :effects_present}
+  # A drain's checkpoint, as the requeue stores it: the suspension a park
+  # would, and the resume that releases it at once.
+  defp continuation(%Lease{} = lease, opts) do
+    case Keyword.get(opts, :checkpoint) do
+      nil ->
+        nil
+
+      %Suspension.Request{pending: nil} = request ->
+        %{
+          suspension: suspension(lease, request, cursor: Keyword.get(opts, :cursor)),
+          resume: %{payload: :elapsed, resumed_at: :now},
+          usage: request.usage
+        }
+    end
   end
 
-  defp do_requeue(lifecycle, %Facts{} = facts, reason, ctx, opts) do
+  defp do_requeue(lifecycle, facts, reason, ctx, opts) do
+    case Keyword.get(opts, :continuation) do
+      nil when facts.effects? -> {:error, :effects_present}
+      continuation -> write_requeue(lifecycle, facts, reason, ctx, continuation || %{}, opts)
+    end
+  end
+
+  defp write_requeue(lifecycle, %Facts{} = facts, reason, ctx, continuation, opts) do
     transition = %Transition{
       op: :requeue,
       run_ref: facts.ref,
       expect: expect(facts),
-      set: %{
-        status: :queued,
-        queued_at: :now,
-        executor_id: nil,
-        deadline: nil,
-        heartbeat_at: nil
-      },
+      set:
+        Map.merge(
+          %{
+            status: :queued,
+            queued_at: :now,
+            executor_id: nil,
+            deadline: nil,
+            heartbeat_at: nil
+          },
+          continuation
+        ),
       meta: %{reason: reason},
       trace: Keyword.get(opts, :trace, [])
     }

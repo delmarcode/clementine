@@ -545,10 +545,13 @@ stop gathering and unwind. That signal is one message —
 `{:clementine, :drain}` — delivered to the process running
 `Runner.execute/2`. The rollout's blocking points (the provider stream,
 the tool await) match it, unwind, and the runner resolves the run:
-**requeue** if the effect fence is unset (the run silently survives the
-deploy — the worker's `{:finished, %{status: :queued}}` arm re-enqueues
-it), or **finish as `interrupted(:drain)`** if effects already fired — an
-immediate, labeled outcome instead of a two-minute reaped mystery.
+**requeue** with a checkpoint of the steps it settled, so the next claim
+continues from them and nothing runs twice, effects or not (the run
+survives the deploy: the worker's `{:finished, %{status: :queued}}` arm
+re-enqueues it), or **finish as `interrupted(:drain)`**, with the steps
+before the batch, when the drain killed a call that may have acted, whose
+outcome is unknown: an immediate, labeled outcome instead of a
+two-minute reaped mystery.
 
 Delivery is host wiring, and a `Registry` plus one shutdown-ordered
 GenServer is all it takes:

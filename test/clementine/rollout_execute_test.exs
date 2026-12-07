@@ -277,7 +277,7 @@ defmodule Clementine.RolloutExecuteTest do
 
   describe "cancellation poll" do
     test "a requested cancel unwinds before the next gather" do
-      assert {:cancelled, :user_stop} =
+      assert {:cancelled, %Result.Cancelled{reason: :user_stop, messages: []}} =
                Rollout.execute(rollout(), cancel?: fn -> {:requested, :user_stop} end)
     end
 
@@ -297,7 +297,10 @@ defmodule Clementine.RolloutExecuteTest do
   describe "signals" do
     test "a mailboxed drain unwinds at the boundary" do
       send(self(), {:clementine, :drain})
-      assert :drained = Rollout.execute(rollout())
+
+      # Nothing settled: the run continues from its prompt.
+      assert {:drained, %Suspension.Request{pending: nil, messages: [%UserMessage{}]}} =
+               Rollout.execute(rollout())
     end
 
     test "a mailboxed lease-lost unwinds at the boundary" do
@@ -307,7 +310,7 @@ defmodule Clementine.RolloutExecuteTest do
 
     test "a mailboxed cancel push unwinds at the boundary" do
       send(self(), {:clementine, :cancel, :now_please})
-      assert {:cancelled, :now_please} = Rollout.execute(rollout())
+      assert {:cancelled, %Result.Cancelled{reason: :now_please}} = Rollout.execute(rollout())
     end
 
     test "a signal surfaced mid-stream aborts the gather" do
@@ -315,7 +318,8 @@ defmodule Clementine.RolloutExecuteTest do
       # stream event and halts; the engine unwinds on that event shape.
       expect_stream([{:text_delta, "par"}, {:signal, {:clementine, :drain}}])
 
-      assert :drained = Rollout.execute(rollout())
+      assert {:drained, %Suspension.Request{messages: [%UserMessage{}]}} =
+               Rollout.execute(rollout())
     end
 
     test "matrix row 4: a cancel push mid token stream aborts the provider stream" do
@@ -324,7 +328,8 @@ defmodule Clementine.RolloutExecuteTest do
       # no poll, no waiting for the model to stop talking.
       expect_stream([{:text_delta, "par"}, {:signal, {:clementine, :cancel, :user_stop}}])
 
-      assert {:cancelled, :user_stop} = Rollout.execute(rollout())
+      assert {:cancelled, %Result.Cancelled{reason: :user_stop, messages: []}} =
+               Rollout.execute(rollout())
     end
 
     test "a drain queued during the gather unwinds before the fence rises" do
@@ -339,7 +344,9 @@ defmodule Clementine.RolloutExecuteTest do
         tool_events("tu_1", "echo", %{"message" => "never"})
       end)
 
-      assert :drained =
+      # The turn whose calls never ran is dropped: the run continues
+      # from its prompt, and the model asks again.
+      assert {:drained, %Suspension.Request{messages: [%UserMessage{}]}} =
                Rollout.execute(rollout(tools: [NotifyingEcho], context: %{notify: test}),
                  mark_effects: fn ->
                    send(test, {:mark, :fence})
@@ -359,7 +366,7 @@ defmodule Clementine.RolloutExecuteTest do
         tool_events("tu_1", "echo", %{"message" => "never"})
       end)
 
-      assert {:cancelled, :queued_stop} =
+      assert {:cancelled, %Result.Cancelled{reason: :queued_stop, messages: []}} =
                Rollout.execute(rollout(tools: [NotifyingEcho], context: %{notify: test}))
 
       refute_received {:mark, :tool}
@@ -383,7 +390,7 @@ defmodule Clementine.RolloutExecuteTest do
 
       # SafePush delivers the cancel the moment it starts, then sleeps
       # forever — only the kill policy can settle this batch.
-      assert {:cancelled, :mid_batch_stop} =
+      assert {:cancelled, %Result.Cancelled{reason: :mid_batch_stop, messages: kept}} =
                Rollout.execute(
                  rollout(
                    tools: [SafePush, UnsafeSlow],
@@ -393,6 +400,24 @@ defmodule Clementine.RolloutExecuteTest do
 
       # The unsafe tool's effect settled coherently before the stop.
       assert_received {:unsafe_done, 80}
+
+      # The batch is kept: the unsafe call's result, and the safe call
+      # the cancel killed reading as stopped, closed by an empty turn.
+      assert [
+               %AssistantMessage{},
+               %ToolResultMessage{
+                 content: [
+                   %Content.ToolResult{
+                     tool_use_id: "tu_1",
+                     content: "Stopped before it answered.",
+                     is_error: true
+                   },
+                   %Content.ToolResult{tool_use_id: "tu_2", is_error: false}
+                 ]
+               },
+               %AssistantMessage{content: []}
+             ] = kept
+
       # One provider call only (Mox verifies): the loop stopped before the
       # next gather, well under the safe tool's infinite sleep.
       assert System.monotonic_time(:millisecond) - started < 2_000
@@ -742,7 +767,7 @@ defmodule Clementine.RolloutExecuteTest do
         tool_events("tu_1", "gated_deploy", %{})
       end)
 
-      assert :drained =
+      assert {:drained, %Suspension.Request{messages: [%UserMessage{}]}} =
                Rollout.execute(rollout(tools: [GatedDeploy], context: %{notify: self()}))
 
       refute_received {:deployed, _args}
@@ -1057,13 +1082,31 @@ defmodule Clementine.RolloutExecuteTest do
 
     test "a signal queued at resume is honored before the approved call executes" do
       send(self(), {:clementine, :drain})
-      checkpoint = approval_checkpoint()
 
-      assert :drained =
+      # A sibling settled before the park; the gated call never ran.
+      checkpoint =
+        approval_checkpoint(
+          batch: [{"tu_1", "gated_deploy", %{"env" => "a"}}, {"tu_2", "gated_deploy", %{}}],
+          pending: {"tu_2", "gated_deploy", %{}},
+          completed: %{"tu_1" => %ToolResult{content: "deployed a", is_error: false}}
+        )
+
+      # The run continues from the batch: the sibling's result kept, the
+      # gated call read as not run, so the model can ask again.
+      assert {:drained, %Suspension.Request{pending: nil, messages: messages}} =
                Rollout.execute(
                  rollout(tools: [GatedDeploy], context: %{notify: self()}),
                  resume: {checkpoint, {:approved, %{}}}
                )
+
+      assert %ToolResultMessage{
+               content: [
+                 %Content.ToolResult{tool_use_id: "tu_1", content: "deployed a"},
+                 %Content.ToolResult{tool_use_id: "tu_2", is_error: true} = not_run
+               ]
+             } = List.last(messages)
+
+      assert not_run.content =~ "Not run"
 
       refute_received {:deployed, _args}
     end
@@ -1074,7 +1117,7 @@ defmodule Clementine.RolloutExecuteTest do
       # raced the claim must not be honored one batch late.
       checkpoint = approval_checkpoint()
 
-      assert {:cancelled, :changed_mind} =
+      assert {:cancelled, %Result.Cancelled{reason: :changed_mind}} =
                Rollout.execute(
                  rollout(tools: [GatedDeploy], context: %{notify: self()}),
                  resume: {checkpoint, {:approved, %{by: "u1"}}},
