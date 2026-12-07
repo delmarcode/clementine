@@ -59,7 +59,7 @@ defmodule <%= @app_module %>.AgentsCase do
 
   @doc """
   Scripts the model's next turn as a model that binds its thinking
-  (Claude Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5, Haiku 5.5) would
+  (Claude Fable and Mythos 5.1 and 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5) would
   answer it.
   `script` is `Clementine.LLM.Anthropic.Fake`'s: say
   `[{:thinking, "..."}, {:text, "Sunny."}]`. The agent's model must be

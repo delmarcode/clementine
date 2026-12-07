@@ -1,7 +1,7 @@
 defmodule Clementine.Models.OpenAI do
   @moduledoc """
   The fact sheets of OpenAI's models (`Clementine.Model`), read from
-  OpenAI's documentation on 2026-11-01.
+  OpenAI's documentation on 2026-12-06.
 
   Each sheet names its model page. The facts across sheets come from
   these pages, all read that day:
@@ -17,15 +17,15 @@ defmodule Clementine.Models.OpenAI do
     token minimum.
   - [Changelog](https://developers.openai.com/api/docs/changelog):
     release dates, which the model pages do not show.
-  - [Using GPT-6](https://developers.openai.com/api/docs/guides/latest-model)
+  - [Using GPT-6.2](https://developers.openai.com/api/docs/guides/latest-model)
     and the [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create):
     rejected sampling parameters, `reasoning.summary`.
   - [Pricing](https://developers.openai.com/api/docs/pricing): Standard
     list prices, short and long context. Every model the page lists long
-    rates for (GPT-6, GPT-6.1, GPT-5.6, GPT-5.5, and GPT-5.4, with their
-    Pro models) bills a request over 272,000 input tokens at them, cached
-    tokens counted (the Responses API's `input_tokens` holds them): 2x
-    input and cache, 1.5x output (each model's page). Batch, Flex, fast
+    rates for (GPT-6.2, GPT-6.1, GPT-6, GPT-5.6, GPT-5.5, and GPT-5.4,
+    with their Pro models) bills a request over 272,000 input tokens at
+    them, cached tokens counted (the Responses API's `input_tokens` holds
+    them): 2x input and cache, 1.5x output (each model's page). Batch, Flex, fast
     mode, and regional processing price otherwise; an app on them
     overrides `prices`.
 
@@ -42,7 +42,7 @@ defmodule Clementine.Models.OpenAI do
   `mid_conversation_system` are Anthropic's mechanisms and stay off.
   """
 
-  @read ~D[2026-11-01]
+  @read ~D[2026-12-06]
   @models "https://developers.openai.com/api/docs/models"
   @pricing "https://developers.openai.com/api/docs/pricing"
   # "Long context: >272K input tokens", priced at the long rates for the
@@ -57,16 +57,16 @@ defmodule Clementine.Models.OpenAI do
 
   # Clementine sends neither, so these record the vendor's rule: the GPT-6
   # guide's "when reasoning effort is not none, remove temperature,
-  # top_p" (every GPT-6 model, at its default effort and above), and
-  # Astra's changelog entry.
+  # top_p" (every GPT-6 model, at its default effort and above; read
+  # 2026-11-01, before the page moved on to GPT-6.2), Astra's changelog
+  # entry, and the GPT-6.2 guide's "omit temperature, top_p".
   @sampling [:temperature, :top_p]
   # GPT-5 and its mini, nano, and pro refuse sampling parameters, and
   # `summary: :concise` is for reasoning models after GPT-5.
   @gpt_5_rejects [:temperature, :top_p, :concise_summary]
-  # The caching guide, the 2026-10-20 changelog, and the pricing page
-  # offer "12h"; the API reference's request-level
-  # `prompt_cache_options.ttl` still says "30m" is the only value, while
-  # its per-breakpoint TTL takes both. The three agree, so 12h stays.
+  # The caching guide offers "30m" (the default) and "12h" on GPT-5.6
+  # and later, as do the 2026-10-20 changelog, the pricing page, and the
+  # API reference's per-breakpoint `ttl`.
   @cache [min_prefix: 1024, ttls: [:thirty_minutes, :twelve_hours]]
 
   @doc false
@@ -74,6 +74,30 @@ defmodule Clementine.Models.OpenAI do
   @spec sheets() :: [keyword()]
   def sheets do
     [
+      [
+        id: "gpt-6.2-astra",
+        line: :astra,
+        display_name: "GPT-6.2 Astra",
+        released_on: ~D[2026-11-17],
+        context: 1_050_000,
+        max_output: 128_000,
+        thinking: gpt_6_2_reasoning(),
+        prices: prices({8, 40, 0.40, {10, 20}}, {16, 60, 0.80, {20, 40}}),
+        rejects: @sampling,
+        cache: @cache
+      ],
+      [
+        id: "gpt-6.2-sol",
+        line: :sol,
+        display_name: "GPT-6.2 Sol",
+        released_on: ~D[2026-11-17],
+        context: 1_050_000,
+        max_output: 128_000,
+        thinking: gpt_6_2_reasoning(),
+        prices: prices({2, 10, 0.10, {2.50, 5}}, {4, 15, 0.20, {5, 10}}),
+        rejects: @sampling,
+        cache: @cache
+      ],
       [
         id: "gpt-6.1-terra",
         line: :terra,
@@ -143,10 +167,7 @@ defmodule Clementine.Models.OpenAI do
         context: 1_050_000,
         max_output: 128_000,
         thinking: reasoning([:none | @gpt_6_efforts], :medium),
-        # Promotional: the pricing page holds these rates "at least through
-        # November 21, 2026" and gives no regular price; GPT-5.5 lists
-        # $5/$30. Re-read the page after that date.
-        prices: prices({4, 20, 0.40, {5, 10}}, {8, 30, 0.80, {10, 20}}),
+        prices: prices({5, 30, 0.50, {6.25, 12.50}}, {10, 45, 1, {12.50, 25}}),
         cache: @cache
       ],
       [
@@ -254,20 +275,20 @@ defmodule Clementine.Models.OpenAI do
         id: "gpt-5.1",
         display_name: "GPT-5.1",
         released_on: ~D[2025-11-13],
-        lifecycle: deprecated(~D[2026-10-01], ~D[2027-04-01], "gpt-6-sol"),
+        lifecycle: deprecated(~D[2026-10-01], ~D[2027-04-01], "gpt-6.2-sol"),
         context: 400_000,
         max_output: 128_000,
         thinking: reasoning([:none, :low, :medium, :high], :none),
         prices: prices({1.25, 10, 0.125, 1.25})
       ],
       [
-        # The deprecations page names GPT-5.6 Sol as the replacement; the
-        # model page recommends GPT-6 Astra. OpenAI publishes no default
+        # The deprecations page names GPT-6.2 Sol as the replacement; the
+        # model page recommends GPT-6.2 Astra. OpenAI publishes no default
         # effort for it.
         id: "gpt-5",
         display_name: "GPT-5",
         released_on: ~D[2025-08-07],
-        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-5.6-sol"),
+        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-6.2-sol"),
         context: 400_000,
         max_output: 128_000,
         thinking: reasoning(@gpt_5_efforts, nil),
@@ -278,7 +299,7 @@ defmodule Clementine.Models.OpenAI do
         id: "gpt-5-mini",
         display_name: "GPT-5 mini",
         released_on: ~D[2025-08-07],
-        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-5.6-terra"),
+        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-6.1-terra"),
         context: 400_000,
         max_output: 128_000,
         thinking: reasoning(@gpt_5_efforts, nil),
@@ -289,7 +310,7 @@ defmodule Clementine.Models.OpenAI do
         id: "gpt-5-nano",
         display_name: "GPT-5 nano",
         released_on: ~D[2025-08-07],
-        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-5.6-luna"),
+        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-6-luna"),
         context: 400_000,
         max_output: 128_000,
         thinking: reasoning(@gpt_5_efforts, nil),
@@ -297,11 +318,11 @@ defmodule Clementine.Models.OpenAI do
         rejects: @gpt_5_rejects
       ],
       [
-        # The replacement is GPT-5.6 Sol with `reasoning.mode: "pro"`.
+        # The replacement is GPT-6.2 Sol with `reasoning.mode: "pro"`.
         id: "gpt-5-pro",
         display_name: "GPT-5 Pro",
         released_on: ~D[2025-10-06],
-        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-5.6-sol"),
+        lifecycle: deprecated(~D[2026-06-11], ~D[2026-12-11], "gpt-6.2-sol"),
         context: 400_000,
         max_output: 272_000,
         thinking: reasoning([:high], :high),
@@ -389,13 +410,20 @@ defmodule Clementine.Models.OpenAI do
 
   defp writes(rate), do: rate
 
-  defp reasoning(efforts, default_effort) do
+  defp reasoning(efforts, default_effort, binding \\ :none) do
     [
       default: :adaptive,
       types: [:adaptive],
       efforts: efforts,
       default_effort: default_effort,
-      binding: :none
+      binding: binding
     ]
   end
+
+  # GPT-6.2 refuses an effort of `none`, and OpenAI publishes no default
+  # (its guide says to start at `medium`). From GPT-6.2 on, the Responses
+  # API drops a reasoning item when anything before it changed
+  # (`prefix_mismatch` in `input_transformations`, the reasoning guide):
+  # it binds its reasoning to the prefix, and drops rather than refuses.
+  defp gpt_6_2_reasoning, do: reasoning(@gpt_6_efforts, nil, :prefix)
 end

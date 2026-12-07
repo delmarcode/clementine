@@ -179,8 +179,8 @@ defmodule Clementine.LLM.AnthropicBindingTest do
 
   describe "which models bind" do
     test "the 5.1-generation sheets bind their thinking; the ones before them do not" do
-      binding = ~w(claude-fable-5-1 claude-mythos-5-1 claude-opus-5-5 claude-sonnet-5-5
-                   claude-haiku-5-5)
+      binding = ~w(claude-fable-5-2 claude-mythos-5-2 claude-fable-5-1 claude-mythos-5-1
+                   claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5)
 
       assert Enum.sort(binding) ==
                Enum.sort(

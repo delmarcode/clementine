@@ -420,17 +420,24 @@ fail as `:incompatible_checkpoint`.
 
 ## Models that bind their thinking
 
-Claude Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5, and Haiku 5.5 (their
-sheets say `thinking: [binding: :prefix]`) bind each thinking block to the conversation it was
+Claude Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet
+5.5, and Haiku 5.5 (their sheets say `thinking: [binding: :prefix]`)
+bind each thinking block to the conversation it was
 produced in: the system prompt, the tools as a set, and every message
 before it. The API accepts a replayed block only while all of that is
 unchanged, and only in the order its conversation produced it. On an
 account created on or after 2026-08-31 a replay after any change is a
-400 (on Mythos 5.1, on every account); on an older one the stale
-reasoning reaches the model and is billed. A conversation breaks the
+400 (on Fable 5.2, Mythos 5.2, and Mythos 5.1, on every account); on an
+older one the stale reasoning reaches the model and is billed. A conversation breaks the
 rule when its app rebuilds the system prompt every turn, deploys a tool,
 slides a window over the history, or replays turns in an order other
 than the one the model saw.
+
+GPT-6.2 Astra and Sol's sheets say `binding: :prefix` too: from GPT-6.2,
+OpenAI's Responses API drops a reasoning item when anything before it
+changed, and never refuses the request. Clementine's OpenAI client
+neither checks nor reports that yet (OPS-307); what follows is what the
+Claude clients do.
 
 What Clementine does about it, without any option:
 
@@ -473,8 +480,9 @@ What Clementine does about it, without any option:
   `system` and `tools` (Claude Sonnet 5 takes none in place, nor does
   Foundry). A model Clementine does not ship says both in its declaration
   (`docs/MODELS.md`), and defaults to neither.
-- **It shows the text written between tool calls.** Claude Fable 5.1,
-  Mythos 5.1, Opus 5.5, Sonnet 5.5, and Fable 5 can write a short
+- **It shows the text written between tool calls.** Claude Fable 5.2,
+  Mythos 5.2, Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5, and Fable 5
+  can write a short
   progress update before a tool call. It comes back as a thinking block
   of its own, empty under the default display. Ask for the text with
   `display: :updates` on the agent, or, on Sonnet 5.5 with up-front

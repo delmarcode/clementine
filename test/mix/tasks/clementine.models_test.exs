@@ -54,7 +54,7 @@ defmodule Mix.Tasks.Clementine.ModelsTest do
            chat     claude-sonnet-5    anthropic  active, retires not before 2027-06-30  claude-sonnet-5-5  binding none->prefix; thinking +between_tools -off; cache read 0.1x->0.05x; min prefix 1024->512
            weather  claude-sonnet-5-5  anthropic  active, retires not before 2027-09-28  -                  -
 
-           Clementine's model sheets were read 2026-11-01. mix clementine.models --check compares them with the vendors' Models APIs.\
+           Clementine's model sheets were read 2026-12-06. mix clementine.models --check compares them with the vendors' Models APIs.\
            """
 
     assert Task.status(report) == 0
@@ -74,7 +74,7 @@ defmodule Mix.Tasks.Clementine.ModelsTest do
     assert text =~ ~r/^per_row +\(agent\/1\) +- +- +- +-$/m
 
     assert text =~
-             ~r/^\(offered\) +gpt-5 +openai +deprecated, shuts down 2026-12-11, replaced by gpt-5.6-sol +no line +-$/m
+             ~r/^\(offered\) +gpt-5 +openai +deprecated, shuts down 2026-12-11, replaced by gpt-6.2-sol +no line +-$/m
 
     assert text =~ ~r/^\(--model\) +claude-sonnt-5 +- +error/m
     assert text =~ ~s(--model claude-sonnt-5: unknown model "claude-sonnt-5")
@@ -143,7 +143,7 @@ defmodule Mix.Tasks.Clementine.ModelsTest do
     assert %{
              "today" => "2026-11-02",
              "registry" => %{
-               "reads" => %{"anthropic" => "2026-11-01", "openai" => "2026-11-01"},
+               "reads" => %{"anthropic" => "2026-12-06", "openai" => "2026-12-06"},
                "stale" => []
              },
              "agents" => [

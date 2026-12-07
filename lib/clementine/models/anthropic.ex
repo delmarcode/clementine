@@ -1,7 +1,7 @@
 defmodule Clementine.Models.Anthropic do
   @moduledoc """
   The fact sheets of Anthropic's models (`Clementine.Model`), read from
-  Anthropic's documentation on 2026-11-01.
+  Anthropic's documentation on 2026-12-06.
 
   Each sheet names the page it was read from. The facts across sheets
   come from these pages, all read that day:
@@ -59,18 +59,19 @@ defmodule Clementine.Models.Anthropic do
   - `foundry:` takes the id as its default deployment name.
 
   What a platform never takes on any model is the platform's
-  (`Clementine.Platform.withheld/1`), not a sheet's: Foundry has no
-  mid-conversation system messages (the page lists the Claude API,
-  Bedrock, Google managed, and Claude Platform on AWS), and Bedrock,
-  Vertex, and Foundry take no tool defined inside one (the page
-  documents `inline-tools-2026-09-15` on the Claude API only).
+  (`Clementine.Platform.withheld/1`), not a sheet's. That function
+  follows the 2026-11-01 page: no mid-conversation system messages on
+  Foundry, and no tool defined inside one on Bedrock, Vertex, or
+  Foundry. The 2026-12-06 page adds Foundry to both (Bedrock and Google
+  managed still take tool changes by reference only), which
+  `withheld/1` does not yet reflect (OPS-308).
   - `claude_on_aws:` takes the Claude API's id.
 
   A retired id keeps a stub sheet (`lifecycle: [status: :retired]`) so
   naming it fails with the replacement Anthropic names.
   """
 
-  @read ~D[2026-11-01]
+  @read ~D[2026-12-06]
   @models "https://platform.claude.com/docs/en/models"
   @pricing "https://platform.claude.com/docs/en/about-claude/pricing"
   @deprecations "https://platform.claude.com/docs/en/about-claude/model-deprecations"
@@ -95,6 +96,10 @@ defmodule Clementine.Models.Anthropic do
   # Anthropic's retired ids, with the dates and replacement the
   # deprecations page gives.
   @retired [
+    {"claude-sonnet-4-5-20250929", "Claude Sonnet 4.5", :sonnet, ~D[2026-09-30], ~D[2026-11-30],
+     "claude-sonnet-5-5"},
+    {"claude-sonnet-4-5", "Claude Sonnet 4.5", :sonnet, ~D[2026-09-30], ~D[2026-11-30],
+     "claude-sonnet-5-5"},
     {"claude-opus-4-1-20250805", "Claude Opus 4.1", :opus, ~D[2026-06-05], ~D[2026-08-05],
      "claude-opus-4-8"},
     {"claude-opus-4-20250514", "Claude Opus 4", :opus, ~D[2026-04-14], ~D[2026-06-15],
@@ -122,6 +127,8 @@ defmodule Clementine.Models.Anthropic do
   # Google Cloud may still serve: input, output, cache hits, and 5-minute
   # and 1-hour writes. The older ones it no longer prices.
   @retired_prices %{
+    "claude-sonnet-4-5-20250929" => {3, 15, 0.30, 3.75, 6},
+    "claude-sonnet-4-5" => {3, 15, 0.30, 3.75, 6},
     "claude-opus-4-1-20250805" => {15, 75, 1.50, 18.75, 30},
     "claude-opus-4-20250514" => {15, 75, 1.50, 18.75, 30},
     "claude-sonnet-4-20250514" => {3, 15, 0.30, 3.75, 6},
@@ -138,6 +145,40 @@ defmodule Clementine.Models.Anthropic do
     # Over 100,000 prompt tokens, cache reads and writes counted, the
     # whole request pays the tier.
     ([
+       [
+         id: "claude-fable-5-2",
+         vendor: :anthropic,
+         line: :fable,
+         display_name: "Claude Fable 5.2",
+         released_on: ~D[2026-11-09],
+         lifecycle: [status: :active, retires_not_before: ~D[2027-11-09]],
+         context: 1_000_000,
+         max_output: 128_000,
+         thinking: binding_thinking([:adaptive], :high),
+         rejects: @rejects_5_1,
+         features: @mid_conversation ++ @features,
+         cache: [min_prefix: 512, ttls: @ttls],
+         prices: prices(8, 40, 0.20, 10, 16),
+         platforms: runtime_only(platforms("claude-fable-5-2")),
+         source: "#{@models}/fable-5-2/overview"
+       ],
+       [
+         id: "claude-mythos-5-2",
+         vendor: :anthropic,
+         line: :mythos,
+         display_name: "Claude Mythos 5.2",
+         released_on: ~D[2026-11-09],
+         lifecycle: [status: :active, retires_not_before: ~D[2027-11-09]],
+         context: 1_000_000,
+         max_output: 128_000,
+         thinking: binding_thinking([:adaptive], :high),
+         rejects: @rejects_5_1,
+         features: @mid_conversation ++ @features,
+         cache: [min_prefix: 512, ttls: @ttls],
+         prices: prices(8, 40, 0.20, 10, 16),
+         platforms: runtime_only(verified_platforms("claude-mythos-5-2")),
+         source: "#{@models}/mythos-5-2/overview"
+       ],
        [
          id: "claude-fable-5-1",
          vendor: :anthropic,
@@ -390,7 +431,12 @@ defmodule Clementine.Models.Anthropic do
            line: :opus,
            display_name: "Claude Opus 4.5",
            released_on: ~D[2025-11-24],
-           lifecycle: [status: :active, retires_not_before: ~D[2026-11-24]],
+           lifecycle: [
+             status: :deprecated,
+             deprecated_on: ~D[2026-11-23],
+             retires_on: ~D[2027-01-22],
+             replacement: "claude-opus-5-5"
+           ],
            context: 200_000,
            max_output: 64_000,
            thinking: thinking_4_5([:low, :medium, :high], :high),
@@ -400,29 +446,6 @@ defmodule Clementine.Models.Anthropic do
            source: "#{@models}/opus-4-5/overview"
          ],
          "20251101"
-       ) ++
-       dated(
-         [
-           id: "claude-sonnet-4-5",
-           vendor: :anthropic,
-           line: :sonnet,
-           display_name: "Claude Sonnet 4.5",
-           released_on: ~D[2025-09-29],
-           lifecycle: [
-             status: :deprecated,
-             deprecated_on: ~D[2026-09-30],
-             retires_on: ~D[2026-11-30],
-             replacement: "claude-sonnet-5-5"
-           ],
-           context: 200_000,
-           max_output: 64_000,
-           thinking: thinking_4_5([], nil),
-           features: @features,
-           cache: [min_prefix: 1024, ttls: @ttls],
-           prices: prices(3, 15, 0.30, 3.75, 6),
-           source: "#{@models}/sonnet-4-5/overview"
-         ],
-         "20250929"
        ) ++
        dated(
          [
@@ -456,7 +479,9 @@ defmodule Clementine.Models.Anthropic do
   # An invitation-only research preview with no model page; the
   # deprecations page sets no retirement date and names no replacement.
   # Its system-message support is in that page's table but not its
-  # prose, so skill loads fold here.
+  # prose, so skill loads fold here. Bedrock's Messages endpoint no
+  # longer lists it (2026-12-06), and Google managed and Foundry offer it
+  # to invited customers under no published id, so it has none of them.
   defp mythos_preview do
     [
       id: "claude-mythos-preview",
@@ -476,17 +501,19 @@ defmodule Clementine.Models.Anthropic do
       # "all other models": 1.25x input for a 5-minute write, 2x for an
       # hour, 0.1x for a hit.
       prices: Keyword.put(prices(25, 125, 2.50, 31.25, 50), :source, @glasswing),
-      platforms: [
-        anthropic: [],
-        bedrock: [id: "anthropic.claude-mythos-preview", lifecycle: :partner]
-      ],
+      platforms: [anthropic: []],
       source: @deprecations
     ]
   end
 
-  # Mythos 5 and 5.1, for verified customers: not on Claude Platform on
+  # The Mythos models, for verified customers: not on Claude Platform on
   # AWS.
   defp verified_platforms(id), do: Keyword.delete(platforms(id), :claude_on_aws)
+
+  # Fable and Mythos 5.2 are on Bedrock's InvokeModel endpoint only
+  # (`global.anthropic.<id>` inference profiles), which Clementine does
+  # not send to.
+  defp runtime_only(platforms), do: Keyword.delete(platforms, :bedrock)
 
   # Opus 4.7 on: dateless ids everywhere, `anthropic.<id>` on Bedrock's
   # Messages endpoint.
@@ -533,8 +560,8 @@ defmodule Clementine.Models.Anthropic do
   # List prices in USD per million tokens, as the pricing page states
   # them: base input, output, cache hits and refreshes, and 5-minute and
   # 1-hour cache writes. Each model's cache-hit rate is its own (0.025x
-  # input on Fable and Mythos 5.1, 0.05x on Opus and Sonnet 5.5, 0.1x on
-  # the rest), never derived from its input rate.
+  # input on Fable and Mythos 5.1 and 5.2, 0.05x on Opus and Sonnet 5.5,
+  # 0.1x on the rest), never derived from its input rate.
   defp prices(input, output, cache_read, five_minutes, one_hour, extra \\ []) do
     [
       currency: "USD",

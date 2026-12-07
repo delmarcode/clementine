@@ -313,8 +313,8 @@ defmodule Clementine.LLM.PolicyTest do
 
     test "a deprecated model, and one whose dates have passed, resolve" do
       # gpt-5 shuts down 2026-12-11; Haiku 4.5 is past its
-      # retire-not-before date of 2026-10-15; Sonnet 4.5 is deprecated.
-      for id <- ["gpt-5", "claude-haiku-4-5", "claude-sonnet-4-5", "gpt-4.1"] do
+      # retire-not-before date of 2026-10-15; Opus 4.5 is deprecated.
+      for id <- ["gpt-5", "claude-haiku-4-5", "claude-opus-4-5", "gpt-4.1"] do
         assert {:ok, %Policy{}} = Policy.resolve(id), id
       end
     end

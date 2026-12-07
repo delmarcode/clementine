@@ -196,12 +196,12 @@ defmodule Clementine.Models.ReportTest do
         Report.build(
           [Chat],
           [{:offer, "claude-haiku-4-5", []}, {:cli, "gpt-5", []}],
-          ~D[2027-04-01]
+          ~D[2027-04-10]
         )
 
       assert %{
                registry: %{
-                 reads: %{anthropic: ~D[2026-11-01], openai: ~D[2026-11-01]},
+                 reads: %{anthropic: ~D[2026-12-06], openai: ~D[2026-12-06]},
                  stale_after_days: 120,
                  stale: [:anthropic, :openai]
                }
