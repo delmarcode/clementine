@@ -7,7 +7,7 @@ You are implementing **$ARGUMENTS** in this repo (the Clementine Elixir library)
 ## Orientation — before writing any code
 
 1. Read **$ARGUMENTS** in Linear (`get_issue` with its relations, then its comments). Its **Done when** (or **Scope** and **Acceptance**) is your work order, and decisions in its comments bind too. If the Linear MCP is not connected in this session, stop and ask for the issue text.
-2. Read `CLAUDE.md`, then the current docs for the area you touch: the README, the guide in `guides/`, `usage-rules.md` for anything a host app sees, `docs/TOOL_AUTHORING.md` for tools, `docs/MODELS.md` for providers.
+2. Read `AGENTS.md`, then the current docs for the area you touch: the README, the guide in `guides/`, `usage-rules.md` for anything a host app sees, `docs/TOOL_AUTHORING.md` for tools, `docs/MODELS.md` for providers.
 3. For lifecycle, runner, reaper, or loop work, read the design record behind it for the rationale and the failure-matrix rows: `docs/DURABLE_EXECUTION_RFC.md` (numbered rows) or `docs/LOOP_RFC.md` (L-rows). Both predate the durable runtime and the loop rewrite: where they and the code disagree, the code and the current docs win, and the issue decides what changes.
 4. Check that every issue in your `blockedBy` relations is merged to `main`. If one isn't, build on its branch only when told to; otherwise stop and report.
 
